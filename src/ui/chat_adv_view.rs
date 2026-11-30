@@ -1,0 +1,1025 @@
+//! Estado e modais de UI da modificacao "Chat Avancado" (`mod_chat_avancado`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+use egui::{Color32, RichText, Rounding, Stroke, Vec2};
+
+use crate::app::GoLiveLiteApp;
+use crate::net::chat_adv::{
+    custom_emoji_url, fetch_custom_emojis, fetch_gifs, fetch_view_once_status, guess_mime_type,
+    is_blocked_filename, is_view_once_mime, open_view_once, upload_and_send_room_media,
+    CustomEmojiSet, GifResult, PendingUploadItem, ViewOnceOpened, ViewOnceStatus,
+};
+use crate::net::protocol::ChatReplyTo;
+use crate::ui::theme::{
+    BG_ELEVATED, BG_SURFACE, BG_TILE, BORDER_SUBTLE, EMERALD, EMERALD_BRIGHT, GOLD,
+    RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+pub const UNICODE_EMOJI_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    ("Rostos", &[
+        ("sorriso", "😄"), ("riso", "😂"), ("chorando_rindo", "🤣"), ("feliz", "😊"),
+        ("piscada", "😉"), ("apaixonado", "😍"), ("beijo", "😘"), ("pensando", "🤔"),
+        ("oculos", "😎"), ("triste", "😢"), ("chorando", "😭"), ("bravo", "😡"),
+        ("chocado", "😱"), ("envergonhado", "😳"), ("dormindo", "😴"), ("festa_rosto", "🥳"),
+    ]),
+    ("Gestos e Símbolos", &[
+        ("joinha", "👍"), ("negativo", "👎"), ("palmas", "👏"), ("maos", "🙌"),
+        ("orando", "🙏"), ("forca", "💪"), ("fogo", "🔥"), ("coracao", "❤️"),
+        ("coracao_roxo", "💜"), ("estrela", "⭐"), ("brilho", "✨"), ("cem", "💯"),
+        ("festa", "🎉"), ("fogos", "🎆"), ("olhos", "👀"), ("caveira", "💀"),
+    ]),
+    ("Mídia & Objetos", &[
+        ("musica", "🎵"), ("microfone", "🎤"), ("fone", "🎧"), ("controle", "🎮"),
+        ("tv", "📺"), ("camera", "📷"), ("cafe", "☕"), ("cerveja", "🍺"),
+        ("pizza", "🍕"), ("trofeu", "🏆"), ("foguete", "🚀"), ("check", "✅"),
+    ]),
+];
+
+pub struct AnimatedGifEntry {
+    pub frames: Vec<(egui::TextureHandle, u16)>,
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFileEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub view_once: bool,
+    pub watermark: bool,
+}
+
+pub struct ActiveViewOnceViewer {
+    pub id: String,
+    pub title: String,
+    pub mime: String,
+    pub watermark: bool,
+    pub watermark_label: String,
+    pub texture: Option<egui::TextureHandle>,
+    pub anim_frames: Vec<(egui::TextureHandle, u16)>,
+    pub anim_started: Instant,
+    pub audio_pcm: Option<(u32, Vec<f32>)>,
+    pub audio_stop: Option<Arc<AtomicBool>>,
+    pub raw_notice: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Drop for ActiveViewOnceViewer {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.audio_stop {
+            f.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub enum ChatAdvEvent {
+    FilesPicked(Vec<PendingFileEntry>),
+    GifsLoaded {
+        query: String,
+        res: Result<Vec<GifResult>, String>,
+    },
+    GifAnimLoaded {
+        url: String,
+        frames: Vec<(u32, u32, u16, Vec<u8>)>,
+    },
+    EmojisLoaded {
+        room: String,
+        res: Result<CustomEmojiSet, String>,
+    },
+    MediaSent(Result<(), String>),
+    ViewOnceStatusLoaded(String, Result<ViewOnceStatus, String>),
+    ViewOnceOpenedRes {
+        id: String,
+        title: String,
+        watermark_label: String,
+        res: Result<ViewOnceOpened, String>,
+    },
+}
+
+pub struct ChatAdvState {
+    pub search_open: bool,
+    pub search_query: String,
+    pub gif_picker_open: bool,
+    pub gif_query: String,
+    pub gif_last_sent_query: String,
+    pub gif_query_changed_at: Option<Instant>,
+    pub gif_loading: bool,
+    pub gif_error: Option<String>,
+    pub gif_results: Vec<GifResult>,
+    pub anim_gifs: HashMap<String, AnimatedGifEntry>,
+    pub anim_lru: VecDeque<String>,
+    pub anim_in_flight: HashSet<String>,
+    pub emoji_picker_open: bool,
+    pub emoji_tab_unicode: bool,
+    pub emoji_query: String,
+    pub emoji_loading: bool,
+    pub emoji_loaded_room: Option<String>,
+    pub emoji_set: Option<CustomEmojiSet>,
+    pub pending_files: Vec<PendingFileEntry>,
+    pub uploading: bool,
+    pub upload_error: Option<String>,
+    pub upload_status: Option<String>,
+    pub vo_statuses: HashMap<String, ViewOnceStatus>,
+    pub vo_fetching: HashSet<String>,
+    pub vo_viewer: Option<ActiveViewOnceViewer>,
+    pub lightbox_url: Option<String>,
+    picking_files: bool,
+    tx: mpsc::UnboundedSender<ChatAdvEvent>,
+    rx: mpsc::UnboundedReceiver<ChatAdvEvent>,
+}
+
+impl ChatAdvState {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            search_open: false,
+            search_query: String::new(),
+            gif_picker_open: false,
+            gif_query: String::new(),
+            gif_last_sent_query: "__init__".to_string(),
+            gif_query_changed_at: None,
+            gif_loading: false,
+            gif_error: None,
+            gif_results: Vec::new(),
+            anim_gifs: HashMap::new(),
+            anim_lru: VecDeque::new(),
+            anim_in_flight: HashSet::new(),
+            emoji_picker_open: false,
+            emoji_tab_unicode: false,
+            emoji_query: String::new(),
+            emoji_loading: false,
+            emoji_loaded_room: None,
+            emoji_set: None,
+            pending_files: Vec::new(),
+            uploading: false,
+            upload_error: None,
+            upload_status: None,
+            vo_statuses: HashMap::new(),
+            vo_fetching: HashSet::new(),
+            vo_viewer: None,
+            lightbox_url: None,
+            picking_files: false,
+            tx,
+            rx,
+        }
+    }
+
+    pub fn reset_room(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.gif_picker_open = false;
+        self.emoji_picker_open = false;
+        self.emoji_loaded_room = None;
+        self.emoji_set = None;
+        self.pending_files.clear();
+        self.uploading = false;
+        self.upload_error = None;
+        self.upload_status = None;
+        self.vo_statuses.clear();
+        self.vo_fetching.clear();
+        self.vo_viewer = None;
+        self.lightbox_url = None;
+    }
+
+    pub fn start_pick_files(&mut self, ctx: &egui::Context) {
+        if self.picking_files || self.uploading {
+            return;
+        }
+        self.picking_files = true;
+        self.upload_error = None;
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-chat-pick".into())
+            .spawn(move || {
+                let paths = crate::ui::file_pick::pick_files_blocking("Anexar arquivo no chat");
+                let mut entries = Vec::new();
+                for path in paths {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("arquivo")
+                        .to_string();
+                    if is_blocked_filename(&name) {
+                        continue;
+                    }
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let mime = guess_mime_type(&path).to_string();
+                    entries.push(PendingFileEntry {
+                        path,
+                        name,
+                        size,
+                        mime,
+                        view_once: false,
+                        watermark: true,
+                    });
+                }
+                let _ = tx.send(ChatAdvEvent::FilesPicked(entries));
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn trigger_gif_search_if_due(&mut self, ctx: &egui::Context) {
+        if !self.gif_picker_open {
+            return;
+        }
+        let q = self.gif_query.trim().to_string();
+        let due_debounce = self
+            .gif_query_changed_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(320));
+        let first_open = self.gif_last_sent_query == "__init__";
+        if (first_open || (due_debounce && q != self.gif_last_sent_query)) && !self.gif_loading {
+            self.gif_query_changed_at = None;
+            self.gif_last_sent_query = q.clone();
+            self.gif_loading = true;
+            self.gif_error = None;
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            std::thread::Builder::new()
+                .name("golive-gif-search".into())
+                .spawn(move || {
+                    let res = fetch_gifs(&q);
+                    let _ = tx.send(ChatAdvEvent::GifsLoaded { query: q, res });
+                    ctx_c.request_repaint();
+                })
+                .ok();
+        }
+    }
+
+    pub fn ensure_emojis_loaded(&mut self, token: Option<&str>, room: &str, ctx: &egui::Context) {
+        if !self.emoji_picker_open || self.emoji_loading {
+            return;
+        }
+        if self.emoji_loaded_room.as_deref() == Some(room) && self.emoji_set.is_some() {
+            return;
+        }
+        let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let tok_s = tok.to_string();
+        let room_s = room.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.emoji_loading = true;
+        std::thread::Builder::new()
+            .name("golive-emoji-picker".into())
+            .spawn(move || {
+                let res = fetch_custom_emojis(&tok_s, &room_s);
+                let _ = tx.send(ChatAdvEvent::EmojisLoaded { room: room_s, res });
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn request_view_once_status(&mut self, token: Option<&str>, id: &str, ctx: &egui::Context) {
+        if self.vo_statuses.contains_key(id) || self.vo_fetching.contains(id) {
+            return;
+        }
+        let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.vo_fetching.insert(id.to_string());
+        let tok_s = tok.to_string();
+        let id_s = id.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-vo-status".into())
+            .spawn(move || {
+                let res = fetch_view_once_status(&tok_s, &id_s);
+                let _ = tx.send(ChatAdvEvent::ViewOnceStatusLoaded(id_s, res));
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn request_open_view_once(
+        &mut self,
+        token: Option<&str>,
+        id: &str,
+        title: &str,
+        watermark_label: &str,
+        ctx: &egui::Context,
+    ) {
+        let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.upload_error = Some("Entre em uma conta para abrir midia unica.".to_string());
+            return;
+        };
+        self.vo_viewer = Some(ActiveViewOnceViewer {
+            id: id.to_string(),
+            title: title.to_string(),
+            mime: String::new(),
+            watermark: true,
+            watermark_label: watermark_label.to_string(),
+            texture: None,
+            anim_frames: Vec::new(),
+            anim_started: Instant::now(),
+            audio_pcm: None,
+            audio_stop: None,
+            raw_notice: Some("Carregando midia unica...".to_string()),
+            error: None,
+        });
+        let tok_s = tok.to_string();
+        let id_s = id.to_string();
+        let title_s = title.to_string();
+        let wm_s = watermark_label.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-vo-open".into())
+            .spawn(move || {
+                let res = open_view_once(&tok_s, &id_s);
+                let _ = tx.send(ChatAdvEvent::ViewOnceOpenedRes {
+                    id: id_s,
+                    title: title_s,
+                    watermark_label: wm_s,
+                    res,
+                });
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn send_pending_media(
+        &mut self,
+        token: Option<&str>,
+        room_handle: &str,
+        client_id: &str,
+        caption: String,
+        reply_to: Option<ChatReplyTo>,
+        ctx: &egui::Context,
+    ) -> bool {
+        if self.uploading || self.pending_files.is_empty() {
+            return false;
+        }
+        let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.upload_error = Some("Token ausente: reconecte a sala para enviar anexos.".to_string());
+            return false;
+        };
+        let items: Vec<PendingUploadItem> = self
+            .pending_files
+            .iter()
+            .take(5)
+            .map(|f| PendingUploadItem {
+                path: f.path.clone(),
+                name: f.name.clone(),
+                mime: f.mime.clone(),
+                view_once: f.view_once && is_view_once_mime(&f.mime),
+                watermark: f.watermark,
+            })
+            .collect();
+        self.uploading = true;
+        self.upload_error = None;
+        self.upload_status = Some("Enviando anexo(s)...".to_string());
+
+        let tok_s = tok.to_string();
+        let room_s = room_handle.to_string();
+        let cid_s = client_id.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-chat-upload".into())
+            .spawn(move || {
+                let res = upload_and_send_room_media(&tok_s, &room_s, &cid_s, &caption, items, reply_to);
+                let _ = tx.send(ChatAdvEvent::MediaSent(res));
+                ctx_c.request_repaint();
+            })
+            .ok();
+        true
+    }
+
+    pub fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                ChatAdvEvent::FilesPicked(list) => {
+                    self.picking_files = false;
+                    for item in list {
+                        if self.pending_files.len() >= 5 {
+                            break;
+                        }
+                        if !self.pending_files.iter().any(|p| p.path == item.path) {
+                            self.pending_files.push(item);
+                        }
+                    }
+                }
+                ChatAdvEvent::GifsLoaded { query, res } => {
+                    if query == self.gif_last_sent_query {
+                        self.gif_loading = false;
+                    }
+                    match res {
+                        Ok(gifs) => {
+                            self.gif_results = gifs;
+                            self.gif_error = None;
+                        }
+                        Err(e) => {
+                            self.gif_error = Some(e);
+                        }
+                    }
+                }
+                ChatAdvEvent::GifAnimLoaded { url, frames } => {
+                    self.anim_in_flight.remove(&url);
+                    if !frames.is_empty() {
+                        let mut tex_frames = Vec::with_capacity(frames.len());
+                        for (idx, (w, h, delay, rgba)) in frames.into_iter().enumerate() {
+                            let tex = ctx.load_texture(
+                                format!("gif_anim:{}:{}", url, idx),
+                                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            tex_frames.push((tex, delay.max(40)));
+                        }
+                        self.anim_lru.retain(|u| u != &url);
+                        self.anim_lru.push_back(url.clone());
+                        while self.anim_lru.len() > 6 {
+                            if let Some(evict) = self.anim_lru.pop_front() {
+                                self.anim_gifs.remove(&evict);
+                            }
+                        }
+                        self.anim_gifs.insert(
+                            url,
+                            AnimatedGifEntry {
+                                frames: tex_frames,
+                                started_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+                ChatAdvEvent::EmojisLoaded { room, res } => {
+                    self.emoji_loading = false;
+                    if let Ok(set) = res {
+                        self.emoji_loaded_room = Some(room);
+                        self.emoji_set = Some(set);
+                    }
+                }
+                ChatAdvEvent::MediaSent(res) => {
+                    self.uploading = false;
+                    self.upload_status = None;
+                    match res {
+                        Ok(()) => {
+                            self.pending_files.clear();
+                            self.upload_error = None;
+                        }
+                        Err(e) => {
+                            self.upload_error = Some(e);
+                        }
+                    }
+                }
+                ChatAdvEvent::ViewOnceStatusLoaded(id, res) => {
+                    self.vo_fetching.remove(&id);
+                    if let Ok(st) = res {
+                        self.vo_statuses.insert(id, st);
+                    }
+                }
+                ChatAdvEvent::ViewOnceOpenedRes {
+                    id,
+                    title,
+                    watermark_label,
+                    res,
+                } => {
+                    if let Some(st) = self.vo_statuses.get_mut(&id) {
+                        if res.is_ok() {
+                            st.viewed_by_me = true;
+                            st.views = st.views.saturating_add(1);
+                        }
+                    }
+                    match res {
+                        Ok(opened) => {
+                            if opened.mime_type == "image/gif" {
+                                if let Ok(frames) = crate::media::image_decode::decode_gif_frames_rgba(&opened.bytes, 1024, 1024, 64) {
+                                    let mut tex_frames = Vec::with_capacity(frames.len());
+                                    for (fi, (w, h, delay, rgba)) in frames.into_iter().enumerate() {
+                                        let tex = ctx.load_texture(
+                                            format!("vo_gif:{id}:{fi}"),
+                                            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        tex_frames.push((tex, delay.max(40)));
+                                    }
+                                    self.vo_viewer = Some(ActiveViewOnceViewer {
+                                        id,
+                                        title,
+                                        mime: opened.mime_type,
+                                        watermark: opened.watermark,
+                                        watermark_label,
+                                        texture: None,
+                                        anim_frames: tex_frames,
+                                        anim_started: Instant::now(),
+                                        audio_pcm: None,
+                                        audio_stop: None,
+                                        raw_notice: None,
+                                        error: None,
+                                    });
+                                    continue;
+                                }
+                            }
+                            if opened.mime_type.starts_with("image/") {
+                                match crate::media::image_decode::decode_image_to_rgba(
+                                    &opened.bytes,
+                                    1600,
+                                    1600,
+                                ) {
+                                    Ok((w, h, rgba)) => {
+                                        let tex = ctx.load_texture(
+                                            format!("view_once:{}", id),
+                                            egui::ColorImage::from_rgba_unmultiplied(
+                                                [w as usize, h as usize],
+                                                &rgba,
+                                            ),
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        self.vo_viewer = Some(ActiveViewOnceViewer {
+                                            id,
+                                            title,
+                                            mime: opened.mime_type,
+                                            watermark: opened.watermark,
+                                            watermark_label,
+                                            texture: Some(tex),
+                                            anim_frames: Vec::new(),
+                                            anim_started: Instant::now(),
+                                            audio_pcm: None,
+                                            audio_stop: None,
+                                            raw_notice: None,
+                                            error: None,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        self.vo_viewer = Some(ActiveViewOnceViewer {
+                                            id,
+                                            title,
+                                            mime: opened.mime_type,
+                                            watermark: opened.watermark,
+                                            watermark_label,
+                                            texture: None,
+                                            anim_frames: Vec::new(),
+                                            anim_started: Instant::now(),
+                                            audio_pcm: None,
+                                            audio_stop: None,
+                                            raw_notice: None,
+                                            error: Some(format!(
+                                                "Falha ao decodificar imagem: {}",
+                                                e
+                                            )),
+                                        });
+                                    }
+                                }
+                            } else if opened.mime_type.starts_with("audio/") {
+                                let pcm = parse_wav_pcm_mono(&opened.bytes);
+                                let notice = if let Some((sr, ref samples)) = pcm {
+                                    let secs = samples.len() as f32 / sr.max(1) as f32;
+                                    Some(format!("Áudio único em memória ({secs:.1}s). Use Reproduzir abaixo."))
+                                } else {
+                                    Some(format!(
+                                        "Áudio único recebido em RAM ({}, {} bytes).",
+                                        opened.mime_type,
+                                        opened.bytes.len()
+                                    ))
+                                };
+                                self.vo_viewer = Some(ActiveViewOnceViewer {
+                                    id,
+                                    title,
+                                    mime: opened.mime_type,
+                                    watermark: opened.watermark,
+                                    watermark_label,
+                                    texture: None,
+                                    anim_frames: Vec::new(),
+                                    anim_started: Instant::now(),
+                                    audio_pcm: pcm,
+                                    audio_stop: None,
+                                    raw_notice: notice,
+                                    error: None,
+                                });
+                            } else {
+                                self.vo_viewer = Some(ActiveViewOnceViewer {
+                                    id,
+                                    title,
+                                    mime: opened.mime_type.clone(),
+                                    watermark: opened.watermark,
+                                    watermark_label,
+                                    texture: None,
+                                    anim_frames: Vec::new(),
+                                    anim_started: Instant::now(),
+                                    audio_pcm: None,
+                                    audio_stop: None,
+                                    raw_notice: Some(format!(
+                                        "Midia unica recebida ({}, {} bytes). Por protecao anti-captura, ela permanece somente na memoria desta sessao.",
+                                        opened.mime_type,
+                                        opened.bytes.len()
+                                    )),
+                                    error: None,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            self.vo_viewer = Some(ActiveViewOnceViewer {
+                                id,
+                                title,
+                                mime: String::new(),
+                                watermark: false,
+                                watermark_label,
+                                texture: None,
+                                anim_frames: Vec::new(),
+                                anim_started: Instant::now(),
+                                audio_pcm: None,
+                                audio_stop: None,
+                                raw_notice: None,
+                                error: Some(e),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn request_gif_anim(&mut self, url: &str, ctx: &egui::Context) {
+        if url.is_empty() || self.anim_gifs.contains_key(url) || self.anim_in_flight.contains(url) {
+            return;
+        }
+        self.anim_in_flight.insert(url.to_string());
+        let u = url.to_string();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-gif-anim".into())
+            .spawn(move || {
+                let mut frames = Vec::new();
+                if let Ok(agent) = crate::net::auth::build_http_agent(Duration::from_secs(10)) {
+                    if let Ok(resp) = agent.get(&u).call() {
+                        let mut buf = Vec::new();
+                        if std::io::Read::read_to_end(&mut resp.into_reader().take(12 * 1024 * 1024), &mut buf).is_ok() {
+                            if let Ok(decoded) = crate::media::image_decode::decode_gif_frames_rgba(&buf, 320, 320, 48) {
+                                frames = decoded;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(ChatAdvEvent::GifAnimLoaded { url: u, frames });
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn current_gif_frame(&self, url: &str, ctx: &egui::Context) -> Option<(egui::TextureId, Vec2)> {
+        let entry = self.anim_gifs.get(url)?;
+        if entry.frames.is_empty() {
+            return None;
+        }
+        if entry.frames.len() == 1 {
+            let t = &entry.frames[0].0;
+            return Some((t.id(), t.size_vec2()));
+        }
+        let elapsed_ms = entry.started_at.elapsed().as_millis() as u64;
+        let total_ms: u64 = entry.frames.iter().map(|(_, d)| (*d).max(40) as u64).sum::<u64>().max(1);
+        let pos = elapsed_ms % total_ms;
+        let mut acc = 0u64;
+        let mut chosen = &entry.frames[0].0;
+        let mut delay_ms = entry.frames[0].1.max(40) as u64;
+        for (tex, d) in &entry.frames {
+            let step = (*d).max(40) as u64;
+            if pos < acc + step {
+                chosen = tex;
+                delay_ms = step;
+                break;
+            }
+            acc += step;
+        }
+        ctx.request_repaint_after(Duration::from_millis(delay_ms.min(120)));
+        Some((chosen.id(), chosen.size_vec2()))
+    }
+
+    pub fn collect_custom_emoji_textures(&mut self, app_tex_fn: &mut dyn FnMut(&str, u32) -> Option<egui::TextureId>, messages: &[crate::net::protocol::ChatMessage]) -> HashMap<String, egui::TextureId> {
+        let mut map = HashMap::new();
+        for m in messages {
+            for eid in crate::net::chat_adv::extract_custom_emoji_ids(&m.text) {
+                if !map.contains_key(&eid) {
+                    let url = custom_emoji_url(&eid);
+                    if let Some(tid) = app_tex_fn(&url, 64) {
+                        map.insert(eid, tid);
+                    }
+                }
+            }
+        }
+        if let Some(ref set) = self.emoji_set {
+            for src in &set.sources {
+                for em in &src.emojis {
+                    if !map.contains_key(&em.id) {
+                        let url = if em.url.is_empty() {
+                            custom_emoji_url(&em.id)
+                        } else {
+                            em.url.clone()
+                        };
+                        if let Some(tid) = app_tex_fn(&url, 64) {
+                            map.insert(em.id.clone(), tid);
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+}
+
+pub fn render_view_once_and_lightbox_modals(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    if !app.has_modification(crate::config::MOD_CHAT_AVANCADO) {
+        return;
+    }
+    let Some(ref mut st) = app.chat_adv else {
+        return;
+    };
+
+    if let Some(ref mut viewer) = st.vo_viewer {
+        let mut keep_open = true;
+        crate::ui::theme::centered_movable_window(
+            &format!("Visualizacao unica • {}", viewer.title),
+            "golive_view_once_modal",
+            ctx,
+            Vec2::new(560.0, 460.0),
+        )
+        .open(&mut keep_open)
+        .resizable(true)
+        .default_size(Vec2::new(560.0, 460.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.2_f32, GOLD))
+                .rounding(Rounding::same(14.0))
+                .inner_margin(egui::Margin::same(12.0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Midia temporaria em RAM (expira ao fechar)")
+                        .size(11.5)
+                        .color(GOLD),
+                );
+                if viewer.watermark && !viewer.watermark_label.is_empty() {
+                    ui.label(
+                        RichText::new(format!("• Marca: {}", viewer.watermark_label))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(ref err) = viewer.error {
+                ui.label(RichText::new(err).size(12.5).color(RED));
+            } else if !viewer.anim_frames.is_empty() {
+                let total_ms: u64 = viewer.anim_frames.iter().map(|(_, d)| (*d).max(40) as u64).sum::<u64>().max(1);
+                let pos = (viewer.anim_started.elapsed().as_millis() as u64) % total_ms;
+                let mut acc = 0u64;
+                let mut chosen = &viewer.anim_frames[0].0;
+                let mut d_ms = 80u64;
+                for (tex, d) in &viewer.anim_frames {
+                    let s = (*d).max(40) as u64;
+                    if pos < acc + s {
+                        chosen = tex;
+                        d_ms = s;
+                        break;
+                    }
+                    acc += s;
+                }
+                if viewer.anim_frames.len() > 1 {
+                    ctx.request_repaint_after(Duration::from_millis(d_ms.min(120)));
+                }
+                let avail = ui.available_size();
+                let tsz = chosen.size_vec2().max(Vec2::splat(1.0));
+                let scale = (avail.x / tsz.x).min((avail.y - 36.0).max(80.0) / tsz.y).min(1.0);
+                let (r, _) = ui.allocate_exact_size(tsz * scale, egui::Sense::hover());
+                ui.painter().image(
+                    chosen.id(),
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else if let Some(ref tex) = viewer.texture {
+                let avail = ui.available_size();
+                let tsz = tex.size_vec2().max(Vec2::splat(1.0));
+                let scale = (avail.x / tsz.x).min((avail.y - 36.0).max(80.0) / tsz.y).min(1.0);
+                let sz = tsz * scale;
+                let (r, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+                ui.painter().image(
+                    tex.id(),
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                if viewer.watermark && !viewer.watermark_label.is_empty() {
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &viewer.watermark_label,
+                        egui::FontId::proportional(16.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 72),
+                    );
+                }
+            } else {
+                if let Some(ref note) = viewer.raw_notice {
+                    ui.label(RichText::new(note).size(12.5).color(TEXT_SECONDARY));
+                }
+                if let Some((sr, ref samples)) = viewer.audio_pcm {
+                    ui.add_space(10.0);
+                    let playing = viewer.audio_stop.as_ref().is_some_and(|f| !f.load(Ordering::Relaxed));
+                    let lbl = if playing { "⏹ Parar áudio" } else { "▶ Reproduzir áudio (em RAM)" };
+                    if ui.button(lbl).clicked() {
+                        if playing {
+                            if let Some(ref f) = viewer.audio_stop {
+                                f.store(true, Ordering::Release);
+                            }
+                            viewer.audio_stop = None;
+                        } else {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            spawn_vo_audio_play(sr, samples.clone(), Arc::clone(&stop));
+                            viewer.audio_stop = Some(stop);
+                        }
+                    }
+                }
+            }
+        });
+        if !keep_open {
+            st.vo_viewer = None;
+            crate::win_tray::trim_process_working_set();
+        }
+        return;
+    }
+
+    if let Some(lb_url) = st.lightbox_url.clone() {
+        let mut keep_open = true;
+        let tex_info = app.resolve_image_sized(&lb_url, 1280);
+        crate::ui::theme::centered_movable_window(
+            "Imagem do chat",
+            "golive_chat_lightbox_modal",
+            ctx,
+            Vec2::new(620.0, 500.0),
+        )
+        .open(&mut keep_open)
+        .resizable(true)
+        .default_size(Vec2::new(620.0, 500.0))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(14.0))
+                .inner_margin(egui::Margin::same(12.0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Abrir no navegador").size(11.5).color(TEXT_PRIMARY))
+                            .fill(BG_ELEVATED),
+                    )
+                    .clicked()
+                {
+                    crate::ui::external_link::request(&lb_url);
+                }
+            });
+            ui.add_space(6.0);
+            if let Some((tid, tsz)) = tex_info {
+                let avail = ui.available_size();
+                let tsz = tsz.max(Vec2::splat(1.0));
+                let scale = (avail.x / tsz.x).min(avail.y / tsz.y).min(1.0);
+                let sz = tsz * scale;
+                let (r, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+                ui.painter().image(
+                    tid,
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.label(RichText::new("Carregando imagem em alta resolucao...").size(12.5).color(TEXT_MUTED));
+            }
+        });
+        if !keep_open {
+            if let Some(ref mut st_mut) = app.chat_adv {
+                st_mut.lightbox_url = None;
+            }
+        }
+    }
+}
+
+fn parse_wav_pcm_mono(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut channels = 1u16;
+    let mut sample_rate = 44100u32;
+    let mut bits_per_sample = 16u16;
+    let mut audio_format = 1u16;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos += 8;
+        if pos + sz > bytes.len() {
+            break;
+        }
+        if tag == b"fmt " && sz >= 16 {
+            audio_format = u16::from_le_bytes(bytes[pos..pos + 2].try_into().ok()?);
+            channels = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().ok()?);
+            sample_rate = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
+            bits_per_sample = u16::from_le_bytes(bytes[pos + 14..pos + 16].try_into().ok()?);
+        } else if tag == b"data" && (audio_format == 1 || audio_format == 3) && channels > 0 {
+            let mut mono = Vec::new();
+            let ch = channels as usize;
+            if audio_format == 1 && bits_per_sample == 16 {
+                for frame in bytes[pos..pos + sz].chunks_exact(2 * ch) {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let s = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]) as f32 / 32768.0;
+                        sum += s;
+                    }
+                    mono.push(sum / ch as f32);
+                }
+            } else if audio_format == 3 && bits_per_sample == 32 {
+                for frame in bytes[pos..pos + sz].chunks_exact(4 * ch) {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch {
+                        let s = f32::from_le_bytes(frame[c * 4..c * 4 + 4].try_into().ok()?);
+                        sum += s;
+                    }
+                    mono.push(sum / ch as f32);
+                }
+            }
+            if !mono.is_empty() {
+                return Some((sample_rate.max(8000), mono));
+            }
+        }
+        pos += sz + (sz & 1);
+    }
+    None
+}
+
+fn spawn_vo_audio_play(sample_rate: u32, samples: Vec<f32>, stop: Arc<AtomicBool>) {
+    std::thread::Builder::new()
+        .name("golive-vo-audio".into())
+        .spawn(move || {
+            use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+            let host = cpal::default_host();
+            let Some(dev) = host.default_output_device() else {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            };
+            let Ok(def_cfg) = dev.default_output_config() else {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            };
+            let out_ch = def_cfg.channels() as usize;
+            let out_sr = def_cfg.sample_rate().0;
+            let cfg = cpal::StreamConfig {
+                channels: def_cfg.channels(),
+                sample_rate: def_cfg.sample_rate(),
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let ratio = sample_rate as f64 / out_sr.max(1) as f64;
+            let mut cursor = 0.0f64;
+            let stop_c = Arc::clone(&stop);
+            let stream = dev.build_output_stream(
+                &cfg,
+                move |data: &mut [f32], _| {
+                    if stop_c.load(Ordering::Relaxed) {
+                        data.fill(0.0);
+                        return;
+                    }
+                    for frame in data.chunks_exact_mut(out_ch) {
+                        let idx = cursor as usize;
+                        let val = if idx < samples.len() { samples[idx] } else { 0.0 };
+                        cursor += ratio;
+                        for c in frame.iter_mut() {
+                            *c = val;
+                        }
+                    }
+                    if cursor as usize >= samples.len() {
+                        stop_c.store(true, Ordering::Relaxed);
+                    }
+                },
+                |_| {},
+                None,
+            );
+            if let Ok(s) = stream {
+                if s.play().is_ok() {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        })
+        .ok();
+}
+
+#[allow(dead_code)]
+fn _keep_imports() {
+    let _ = (BG_TILE, EMERALD, EMERALD_BRIGHT);
+}

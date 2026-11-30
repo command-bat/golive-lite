@@ -90,6 +90,7 @@ use crate::media::screen_capture::{
 
 const NV12_POOL_SIZE: usize = 3;
 const PREVIEW_INTERVAL_MS: u64 = 50; // ~20 fps nitido para preview local sem bloquear o encoder
+const STATIC_PREVIEW_MS: u64 = 1_000; // previa local com a tela parada: 1 quadro por segundo
 const STATIC_HEARTBEAT_MS: u64 = 1_000; // 1 fps quando a tela esta totalmente estatica
 const DUPL_LOST_TO_WGC_MS: u64 = 1_000;
 const ACCESS_LOST_TIMEOUT_MS: u64 = 10_000;
@@ -2145,6 +2146,7 @@ fn pump_preview_locked(
     context: &ID3D11DeviceContext,
     video_context: &ID3D11VideoContext,
     on_preview: &mut dyn FnMut(usize, usize, Vec<u8>),
+    min_write_interval: Duration,
 ) {
     let read_idx = st.vp_res.prev_idx ^ 1;
     if st.vp_res.prev_pending[read_idx] {
@@ -2194,9 +2196,7 @@ fn pump_preview_locked(
     }
 
     let write_idx = st.vp_res.prev_idx;
-    if !st.vp_res.prev_pending[write_idx]
-        && st.last_preview_at.elapsed() >= Duration::from_millis(PREVIEW_INTERVAL_MS)
-    {
+    if !st.vp_res.prev_pending[write_idx] && st.last_preview_at.elapsed() >= min_write_interval {
         if let (Some(pvp), Some(pov), Some(ptex), Some(stage_write)) = (
             &st.vp_res.prev_vp,
             &st.vp_res.prev_ov,
@@ -2247,6 +2247,22 @@ impl CaptureShared {
         let heartbeat_due = allow_heartbeat && idle >= Duration::from_millis(STATIC_HEARTBEAT_MS);
         let due_new = st.pending_submit && is_due_with_slack(idle, self.frame_interval, force_kf_flag);
         if !due_new && !heartbeat_due && !(force_kf_flag && st.frame_idx > 0) {
+            // Tela parada: nenhum quadro novo para o encoder, mas a previa local nao pode
+            // depender disso. Sem isto, desligar e religar a propria previa com a tela estatica
+            // ficava para sempre em "Conectando midia..." (a previa so saia junto de um envio, e
+            // a leitura e em duas etapas). Aqui: termina a leitura pendente e, no maximo 1x por
+            // segundo, copia o quadro atual do canvas.
+            if let Some(preview_cb) = on_preview {
+                if self.preview_enabled.load(Ordering::Relaxed) {
+                    pump_preview_locked(
+                        st,
+                        &self.context.0,
+                        &self.video_context.0,
+                        preview_cb,
+                        Duration::from_millis(STATIC_PREVIEW_MS),
+                    );
+                }
+            }
             return Ok(None);
         }
 
@@ -2271,7 +2287,13 @@ impl CaptureShared {
 
         if let Some(preview_cb) = on_preview {
             if self.preview_enabled.load(Ordering::Relaxed) {
-                pump_preview_locked(st, &self.context.0, &self.video_context.0, preview_cb);
+                pump_preview_locked(
+                    st,
+                    &self.context.0,
+                    &self.video_context.0,
+                    preview_cb,
+                    Duration::from_millis(PREVIEW_INTERVAL_MS),
+                );
             } else if st.prev_rgba_scratch.capacity() > 0 {
                 st.prev_rgba_scratch = Vec::new();
             }

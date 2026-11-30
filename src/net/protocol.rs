@@ -268,16 +268,16 @@ pub struct ProfileLink {
 pub const ROOM_PERMISSION_ROWS: &[(&str, &str)] = &[
     ("mic", "Permitir que todos liguem o microfone"),
     ("screen", "Permitir que todos compartilhem sua tela"),
-    ("camera", "Permitir que todos liguem sua camera"),
-    ("videoSource", "Permitir que todos adicionem uma fonte de video"),
+    ("camera", "Permitir que todos liguem sua câmera"),
+    ("videoSource", "Permitir que todos adicionem uma fonte de vídeo"),
     ("chat", "Permitir que todos enviem mensagens no chat"),
     ("gif", "Permitir que todos enviem GIFS"),
     ("image", "Permitir que todos enviem imagens"),
     ("theme", "Permitir que Pro Max troquem o tema da sala"),
     ("tools", "Permitir que todos abram e fechem ferramentas"),
-    ("music", "Permitir que todos coloquem musica"),
+    ("music", "Permitir que todos coloquem música"),
     ("recording", "Permitir que todos gravem a chamada"),
-    ("transcript", "Permitir que todos usem transcricao e traducao ao vivo"),
+    ("transcript", "Permitir que todos usem transcrição e tradução ao vivo"),
     ("clips", "Permitir que todos criem clipes"),
 ];
 
@@ -403,6 +403,19 @@ impl PlanTier {
             self,
             PlanTier::Premium | PlanTier::PremiumMax | PlanTier::ProUltra
         )
+    }
+
+    pub fn is_pro_max_or_ultra(self) -> bool {
+        matches!(self, PlanTier::PremiumMax | PlanTier::ProUltra)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanTier::Free | PlanTier::Account => "free",
+            PlanTier::Premium => "pro",
+            PlanTier::PremiumMax => "pro_max",
+            PlanTier::ProUltra => "pro_ultra",
+        }
     }
 
     /// Quantidade maxima de telas simultaneas conforme regras oficiais do GoLive (`multiScreen.ts`).
@@ -659,6 +672,10 @@ pub struct PeerInfo {
     pub mobile_app_os: Option<String>,
     #[serde(default)]
     pub presence: Option<String>,
+    #[serde(default)]
+    pub rc: Option<bool>,
+    #[serde(default)]
+    pub rc_by: Option<Value>,
 }
 
 impl PeerInfo {
@@ -696,6 +713,21 @@ pub struct ChatReplyTo {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    pub url: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(rename = "type", default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub view_once: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub id: String,
     pub from: String,
@@ -722,6 +754,8 @@ pub struct ChatMessage {
     pub url: Option<String>,
     #[serde(default)]
     pub images: Option<Vec<String>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<ChatAttachment>>,
     #[serde(default)]
     pub reply_to: Option<ChatReplyTo>,
     #[serde(default)]
@@ -754,6 +788,21 @@ pub struct VideoSource {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct RoomMusicTrack {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub video_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub added_by_id: Option<String>,
+    #[serde(default)]
+    pub added_by_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct MusicSource {
     pub id: String,
     pub kind: String,
@@ -761,6 +810,22 @@ pub struct MusicSource {
     pub title: Option<String>,
     #[serde(default)]
     pub video_id: Option<String>,
+    #[serde(default)]
+    pub playlist_id: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<RoomMusicTrack>,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub added_by_id: Option<String>,
+    #[serde(default)]
+    pub added_by_name: Option<String>,
+    #[serde(default)]
+    pub control_mode: Option<String>,
     #[serde(default)]
     pub playing: bool,
     #[serde(default)]

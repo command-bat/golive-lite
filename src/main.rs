@@ -6,6 +6,7 @@ mod app;
 mod config;
 mod media;
 mod net;
+mod rtss;
 mod ui;
 mod win_tray;
 
@@ -59,7 +60,30 @@ fn init_dpi_awareness() {
     }
 }
 
+/// Quem instalou antes do setup novo (ou instalou o RivaTuner depois) tambem sai do overlay:
+/// uma vez por maquina, em segundo plano, so com RTSS presente. O UAC, se precisar, aparece
+/// uma vez so — recusou, nao pergunta de novo (marca `rtss-asked` ao lado do config.json).
+fn exclude_from_rtss_once() {
+    let _ = std::thread::Builder::new().name("golive-rtss".into()).spawn(|| {
+        if !rtss::needs_profile() {
+            return;
+        }
+        let marker = config::AppConfig::config_path().with_file_name("rtss-asked");
+        if rtss::write_profile().is_ok() || marker.exists() {
+            return;
+        }
+        let _ = std::fs::write(&marker, b"1");
+        if let Ok(me) = std::env::current_exe() {
+            let _ = rtss::ensure_excluded(&me);
+        }
+    });
+}
+
 fn main() -> eframe::Result<()> {
+    // Aberto como administrador so para excluir o app do RivaTuner (ver rtss.rs).
+    if std::env::args().skip(1).any(|a| a == rtss::ELEVATED_FLAG) {
+        std::process::exit(rtss::run_elevated_mode());
+    }
     let start_hidden = std::env::args()
         .skip(1)
         .any(|a| matches!(a.as_str(), "--hidden" | "--tray" | "--autostart"));
@@ -78,6 +102,7 @@ fn main() -> eframe::Result<()> {
 
     diag_log::init_logging();
     init_dpi_awareness();
+    exclude_from_rtss_once();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -4,6 +4,10 @@ pub mod camera_capture;
 pub mod codecs;
 pub mod gpu_capture;
 pub mod image_decode;
+#[cfg(feature = "mod_gravacao")]
+pub mod mp4_writer;
+#[cfg(feature = "mod_gravacao")]
+pub mod recorder;
 pub mod screen_capture;
 pub mod system_audio;
 pub mod video_stream;

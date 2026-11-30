@@ -143,6 +143,14 @@ pub struct MicState {
     pub ptt_vk: Arc<AtomicU32>,
     /// Relogio monotonico de frames (20 ms cada) preservado entre reinicios de dispositivo.
     pub frame_seq_clock: Arc<AtomicU64>,
+    #[cfg(feature = "mod_gravacao")]
+    pub record_active: Arc<AtomicBool>,
+    #[cfg(feature = "mod_gravacao")]
+    pub record_sink: Arc<Mutex<Option<mpsc::SyncSender<Vec<i16>>>>>,
+    #[cfg(feature = "mod_controle_remoto")]
+    pub transcript_active: Arc<AtomicBool>,
+    #[cfg(feature = "mod_controle_remoto")]
+    pub transcript_sink: Arc<Mutex<Option<mpsc::SyncSender<Vec<i16>>>>>,
 }
 
 impl Default for MicState {
@@ -155,6 +163,14 @@ impl Default for MicState {
             push_to_talk: Arc::new(AtomicBool::new(false)),
             ptt_vk: Arc::new(AtomicU32::new(0x56)),
             frame_seq_clock: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "mod_gravacao")]
+            record_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "mod_gravacao")]
+            record_sink: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "mod_controle_remoto")]
+            transcript_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "mod_controle_remoto")]
+            transcript_sink: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -187,6 +203,30 @@ impl MicCapture {
             selected_device: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
             frame_tx,
+        }
+    }
+
+    #[cfg(feature = "mod_gravacao")]
+    pub fn set_recording_tap(&self, sink: Option<mpsc::SyncSender<Vec<i16>>>) {
+        self.state.record_active.store(false, Ordering::Release);
+        let has_sink = sink.is_some();
+        if let Ok(mut slot) = self.state.record_sink.lock() {
+            *slot = sink;
+        }
+        if has_sink {
+            self.state.record_active.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "mod_controle_remoto")]
+    pub fn set_transcript_tap(&self, sink: Option<mpsc::SyncSender<Vec<i16>>>) {
+        self.state.transcript_active.store(false, Ordering::Release);
+        let has_sink = sink.is_some();
+        if let Ok(mut slot) = self.state.transcript_sink.lock() {
+            *slot = sink;
+        }
+        if has_sink {
+            self.state.transcript_active.store(true, Ordering::Release);
         }
     }
 
@@ -354,6 +394,24 @@ fn process_cpal_chunk(
         gain,
         vad_thresh,
         |frame| {
+            #[cfg(feature = "mod_gravacao")]
+            if state.record_active.load(Ordering::Relaxed) {
+                if let Ok(slot) = state.record_sink.try_lock() {
+                    if let Some(ref rec_tx) = *slot {
+                        let _ = rec_tx.try_send(frame.samples.to_vec());
+                    }
+                }
+            }
+            #[cfg(feature = "mod_controle_remoto")]
+            if state.transcript_active.load(Ordering::Relaxed) {
+                if let Ok(slot) = state.transcript_sink.try_lock() {
+                    if let Some(ref tr_tx) = *slot {
+                        // Decimacao 48 kHz -> 16 kHz mono (320 samples/frame = 20 ms)
+                        let pcm16k: Vec<i16> = frame.samples.iter().step_by(3).copied().collect();
+                        let _ = tr_tx.try_send(pcm16k);
+                    }
+                }
+            }
             let _ = tx.try_send(frame);
         },
     );

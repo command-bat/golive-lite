@@ -4,8 +4,14 @@ use std::sync::atomic::Ordering;
 
 use crate::app::{AppSystemTab, GoLiveLiteApp, MediaTileEntry, UserSettingsTab};
 use crate::config::{vk_name, MOD_PERFIL, MOD_PERMISSOES_CHAMADA};
+#[cfg(feature = "mod_chat_avancado")]
+use crate::config::MOD_CHAT_AVANCADO;
+#[cfg(feature = "mod_controle_remoto")]
+use crate::config::MOD_CONTROLE_REMOTO;
 #[cfg(feature = "mod_ferramentas")]
 use crate::config::MOD_FERRAMENTAS;
+#[cfg(feature = "mod_gravacao")]
+use crate::config::MOD_GRAVACAO;
 use crate::media::audio::MicCapture;
 use crate::media::audio_mixer::AudioMixer;
 use crate::net::protocol::{
@@ -31,9 +37,16 @@ use crate::ui::theme::{
     EMERALD, EMERALD_BRIGHT, GOLD, RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::top_banners::render_top_warns;
-use crate::ui::video_tile::{fit_aspect, render_video_tile, VideoTileViewModel};
+use crate::ui::video_tile::{
+    fit_aspect, paint_video_texture_transformed, render_video_tile, VideoTileViewModel,
+};
 
 pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    // Ja esta nesta sala em outro dispositivo: a pergunta antes de entrar (tela inteira, como o site).
+    if let Some((devices, max_devices)) = app.device_conflict {
+        render_device_conflict(app, ctx, devices, max_devices);
+        return;
+    }
     let tiles = app.collect_media_tiles();
     let has_media = !tiles.is_empty();
     let left_collapsed = has_media && app.left_sidebar_collapsed;
@@ -86,6 +99,13 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     TEXT_SECONDARY,
                 );
                 if home_resp.clicked() {
+                    // "Paginas do Go Live": a casinha leva ao inicio sem sair da chamada (a sala
+                    // fica encaixada no canto, como o `RoomCallHost` do site).
+                    #[cfg(feature = "mod_paginas_golive")]
+                    if app.has_modification(crate::config::MOD_PAGINAS_GOLIVE) {
+                        app.room_docked = true;
+                        return;
+                    }
                     app.leave_room();
                     return;
                 }
@@ -153,18 +173,227 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 
                     crate::ui::top_banners::alerts_bell_button(app, ui, 28.0);
 
-                    let pro_resp = icons::icon_button(
-                        ui,
-                        Vec2::splat(28.0),
-                        Color32::from_rgb(13, 46, 35),
-                        Stroke::new(1.0_f32, Color32::from_rgb(20, 83, 56)),
-                        Rounding::same(8.0),
-                        "Go Live Pro / Loja",
-                        |p, c, col| icons::paint_shop(p, c, 14.5, col),
-                        EMERALD_BRIGHT,
-                    );
-                    if pro_resp.clicked() {
-                        crate::ui::external_link::request("https://golive.nemtudo.me/pro");
+                    {
+                        let pro_tone = app
+                            .logged_account
+                            .as_ref()
+                            .and_then(|a| crate::net::protocol::verified_badge_tone(&a.flags))
+                            .unwrap_or(crate::net::protocol::VerifiedTone::Blue);
+                        let pro_btn = icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            Color32::from_rgb(16, 36, 62),
+                            Stroke::new(1.0_f32, Color32::from_rgb(37, 99, 235)),
+                            Rounding::same(8.0),
+                            "Go Live Pro (planos e benefícios)",
+                            |p, c, _| icons::paint_verified_seal(p, c, 6.8, pro_tone),
+                            TEXT_PRIMARY,
+                        );
+                        if pro_btn.clicked() {
+                            let ctx_c = ui.ctx().clone();
+                            app.open_pro_page(&ctx_c);
+                        }
+                    }
+
+                    #[cfg(feature = "mod_loja")]
+                    if app.has_modification(crate::config::MOD_LOJA) {
+                        let shop_resp = icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            Color32::from_rgb(13, 46, 35),
+                            Stroke::new(1.0_f32, Color32::from_rgb(20, 83, 56)),
+                            Rounding::same(8.0),
+                            "Loja de Cosméticos & Emblemas",
+                            |p, c, col| icons::paint_shop(p, c, 14.5, col),
+                            EMERALD_BRIGHT,
+                        );
+                        if shop_resp.clicked() {
+                            let tok = app.config.account_token.clone();
+                            let ctx_c = ui.ctx().clone();
+                            let st = app
+                                .store_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::store_view::StoreState::new()));
+                            st.open_with_tab(crate::ui::store_view::StoreTab::NameColor, tok, &ctx_c);
+                        }
+                    }
+
+                    #[cfg(feature = "mod_temas")]
+                    if app.has_modification(crate::config::MOD_TEMAS) {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            BG_ELEVATED,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            Rounding::same(8.0),
+                            "Temas",
+                            |p, c, col| icons::paint_palette(p, c, 14.0, col),
+                            TEXT_PRIMARY,
+                        )
+                        .clicked()
+                        {
+                            let tok = app.config.account_token.clone();
+                            let ctx_c = ui.ctx().clone();
+                            let th = app
+                                .themes_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::themes_view::ThemesState::new()));
+                            th.open_hub(tok, &ctx_c);
+                        }
+                    }
+
+                    #[cfg(feature = "mod_mensagens")]
+                    if app.has_modification(crate::config::MOD_MENSAGENS) {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("DM").size(11.0).semibold().color(TEXT_PRIMARY))
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(34.0, 28.0)),
+                            )
+                            .on_hover_text("Mensagens Diretas")
+                            .clicked()
+                        {
+                            let tok = app.config.account_token.clone();
+                            let ctx_c = ui.ctx().clone();
+                            let dm = app
+                                .dm_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+                            dm.open_inbox(tok, &ctx_c);
+                        }
+                    }
+
+                    #[cfg(feature = "mod_paginas_golive")]
+                    if app.has_modification(crate::config::MOD_PAGINAS_GOLIVE) {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            BG_ELEVATED,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            Rounding::same(8.0),
+                            "Salas Publicas / Mapa / Chamados / Bots",
+                            |p, c, col| icons::paint_globe(p, c, 14.0, col),
+                            TEXT_PRIMARY,
+                        )
+                        .clicked()
+                        {
+                            let tok = app.config.account_token.clone();
+                            let ctx_c = ui.ctx().clone();
+                            let pg = app
+                                .pages_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::pages_view::PagesState::new()));
+                            pg.open_with_tab(crate::ui::pages_view::PagesTab::Rooms, tok, &ctx_c);
+                        }
+                    }
+
+                    #[cfg(feature = "mod_midia_sala")]
+                    if app.has_modification(crate::config::MOD_MIDIA_SALA) {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            BG_ELEVATED,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            Rounding::same(8.0),
+                            "Musica & Fontes de Video",
+                            |p, c, col| icons::paint_music(p, c, 14.0, col),
+                            TEXT_PRIMARY,
+                        )
+                        .clicked()
+                        {
+                            let rm = app.room_media_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::room_media_view::RoomMediaModState::new())
+                            });
+                            rm.open = !rm.open;
+                        }
+                    }
+
+                    #[cfg(feature = "mod_gravacao")]
+                    if app.has_modification(crate::config::MOD_GRAVACAO) {
+                        let rec_on = app.recording_mod.as_ref().is_some_and(|r| r.is_recording());
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            if rec_on { Color32::from_rgb(80, 20, 24) } else { BG_ELEVATED },
+                            Stroke::new(1.0_f32, if rec_on { RED } else { BORDER_SUBTLE }),
+                            Rounding::same(8.0),
+                            "Gravação e Clipes",
+                            |p, c, col| icons::paint_record_dot(p, c, 12.0, col),
+                            if rec_on { RED } else { TEXT_PRIMARY },
+                        )
+                        .clicked()
+                        {
+                            let rc = app.recording_mod.get_or_insert_with(|| {
+                                Box::new(crate::media::recorder::RecordingModState::new())
+                            });
+                            rc.open = !rc.open;
+                        }
+
+                        if app.config.clips_buffer_enabled
+                            && !app.room_capture_protected
+                            && (app.is_room_manager() || app.room_permissions.clips)
+                        {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clipe").size(11.0).semibold().color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(42.0, 28.0)),
+                                )
+                                .on_hover_text("Salvar clipe instantâneo dos últimos 30s")
+                                .clicked()
+                            {
+                                let rc = app.recording_mod.get_or_insert_with(|| {
+                                    Box::new(crate::media::recorder::RecordingModState::new())
+                                });
+                                rc.save_instant_clip(true, false);
+                                rc.open = true;
+                            }
+                        }
+                    }
+
+                    #[cfg(feature = "mod_controle_remoto")]
+                    if app.has_modification(crate::config::MOD_CONTROLE_REMOTO) {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            BG_ELEVATED,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            Rounding::same(8.0),
+                            "Controle Remoto & Transcricao ao Vivo",
+                            |p, c, col| icons::paint_subtitles(p, c, 14.0, col),
+                            TEXT_PRIMARY,
+                        )
+                        .clicked()
+                        {
+                            let rc = app.remote_ctrl_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
+                            });
+                            rc.open = !rc.open;
+                        }
+                    }
+
+                    #[cfg(feature = "mod_permissoes_chamada")]
+                    if app.has_modification(crate::config::MOD_PERMISSOES_CHAMADA) && app.is_room_manager() {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(28.0),
+                            BG_ELEVATED,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            Rounding::same(8.0),
+                            "Gerenciar sala e permissoes",
+                            |p, c, col| icons::paint_gear(p, c, 14.0, col),
+                            TEXT_PRIMARY,
+                        )
+                        .clicked()
+                        {
+                            let mgr = app.manage_room_mod.get_or_insert_with(|| {
+                                Box::new(crate::app::ManageRoomModState::new())
+                            });
+                            mgr.manage_room_view = crate::ui::manage_room_modal::ManageRoomView::Menu;
+                            mgr.show_manage_room_modal = true;
+                        }
                     }
 
                     let copy_recent = app.copied_feedback_until_ms > now_epoch_ms()
@@ -214,27 +443,7 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             });
         });
 
-    // Banners de conflito de dispositivo / erro de sala
-    if let Some((devices, max_devices)) = app.device_conflict {
-        egui::TopBottomPanel::top("device_conflict_banner").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Voce ja esta nesta sala em outro dispositivo ({}/{}). Deseja entrar mesmo assim?",
-                        devices, max_devices
-                    ))
-                    .color(AMBER),
-                );
-                if ui.button("Entrar mesmo assim").clicked() {
-                    app.confirm_device_join();
-                }
-                if ui.button("Cancelar").clicked() {
-                    app.leave_room();
-                }
-            });
-        });
-    }
-
+    // Erro de sala
     if let Some(ref err) = app.room_banner_error.clone() {
         egui::TopBottomPanel::top("room_error_banner").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -260,6 +469,22 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     render_profile_modal(app, ctx);
     #[cfg(feature = "mod_ferramentas")]
     render_room_tools_modal(app, ctx);
+    #[cfg(feature = "mod_ferramentas")]
+    crate::ui::room_tools_modal::render_annotate_dock(app, ctx);
+
+    #[cfg(feature = "mod_grupos")]
+    if app.has_modification(crate::config::MOD_GRUPOS) {
+        if app.groups_mod.is_none() {
+            app.groups_mod = Some(Box::new(crate::ui::groups_view::GroupsModState::new()));
+        }
+        egui::SidePanel::left("room_group_rail_panel")
+            .resizable(false)
+            .exact_width(82.0)
+            .frame(egui::Frame::none().fill(BG_MAIN).inner_margin(egui::Margin { left: 12.0, right: 0.0, top: 12.0, bottom: 12.0 }))
+            .show(ctx, |ui| {
+                crate::ui::groups_view::render_group_rail(app, ui, ctx);
+            });
+    }
 
     // 2. Coluna Esquerda (300px fiel ao WatchRoom.tsx): Participantes + "{N} on" / Anuncio de Parceiro
     if !left_collapsed {
@@ -393,6 +618,24 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                 }
                             };
 
+                            let (self_sq, self_frag_deco) = icons::parse_avatar_fragments(self_av_url.as_deref());
+                            #[cfg(feature = "mod_loja")]
+                            let self_deco_tex = if app.has_modification(crate::config::MOD_LOJA) {
+                                let explicit = app
+                                    .logged_account
+                                    .as_ref()
+                                    .and_then(|a| a.equipped_avatar_decoration.clone())
+                                    .or(self_frag_deco);
+                                explicit.as_deref().and_then(|u| app.resolve_and_load_image(u, 64))
+                            } else {
+                                None
+                            };
+                            #[cfg(not(feature = "mod_loja"))]
+                            let self_deco_tex = {
+                                let _ = self_frag_deco;
+                                None
+                            };
+
                             egui::ScrollArea::vertical()
                                 .id_salt("participants_scroll")
                                 .max_height((list_card_h - 42.0).max(50.0))
@@ -415,6 +658,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                             flags: &self_flags,
                                             name_color: self_name_color.as_deref(),
                                             avatar_tex: self_av_tex,
+                                            is_square_avatar: self_sq,
+                                            avatar_deco_tex: self_deco_tex,
                                             is_owner: self_owner,
                                             is_admin: self_admin,
                                             is_app: true,
@@ -440,8 +685,20 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 
                                     for idx in visible_indices {
                                         let peer_av_url = app.peers[idx].avatar_url.clone();
+                                        let (p_sq, p_frag_deco) = icons::parse_avatar_fragments(peer_av_url.as_deref());
                                         let peer_av_tex =
                                             app.resolve_and_load_avatar(peer_av_url.as_deref());
+                                        #[cfg(feature = "mod_loja")]
+                                        let p_deco_tex = if app.has_modification(crate::config::MOD_LOJA) {
+                                            p_frag_deco.as_deref().and_then(|u| app.resolve_and_load_image(u, 64))
+                                        } else {
+                                            None
+                                        };
+                                        #[cfg(not(feature = "mod_loja"))]
+                                        let p_deco_tex = {
+                                            let _ = p_frag_deco;
+                                            None
+                                        };
                                         let p_hand_raised = {
                                             #[cfg(feature = "mod_ferramentas")]
                                             {
@@ -491,6 +748,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                                 flags: peer_flags,
                                                 name_color: peer.name_color.as_deref(),
                                                 avatar_tex: peer_av_tex,
+                                                is_square_avatar: p_sq,
+                                                avatar_deco_tex: p_deco_tex,
                                                 is_owner: p_owner,
                                                 is_admin: p_admin,
                                                 is_app: peer.app.unwrap_or(false),
@@ -645,9 +904,104 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                         let self_uid_clone = app.self_user_id.clone();
                         let self_id_clone = app.self_id.clone();
                         let is_mgr = app.is_room_manager();
+                        let can_chat = is_mgr || app.room_permissions.chat;
+                        let can_gif = is_mgr || app.room_permissions.gif;
+                        let can_image = is_mgr || app.room_permissions.image;
+
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let has_chat_adv = app.has_modification(MOD_CHAT_AVANCADO);
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let mut chat_adv_imgs: std::collections::HashMap<String, (egui::TextureId, Vec2)> =
+                            std::collections::HashMap::new();
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let mut chat_adv_emojis: std::collections::HashMap<String, egui::TextureId> =
+                            std::collections::HashMap::new();
+                        #[cfg(feature = "mod_chat_avancado")]
+                        if has_chat_adv {
+                            let chat_tok = app.effective_chat_auth_token();
+                            let room_h = app.current_room.clone().unwrap_or_default();
+                            app.chat_adv
+                                .get_or_insert_with(|| Box::new(crate::ui::chat_adv_view::ChatAdvState::new()));
+                            let mut img_urls = Vec::new();
+                            let mut emoji_urls: Vec<(String, String)> = Vec::new();
+                            for m in &app.chat_messages {
+                                if m.kind.as_deref() == Some("gif") {
+                                    if let Some(ref u) = m.url {
+                                        img_urls.push(u.clone());
+                                    }
+                                }
+                                if let Some(ref imgs) = m.images {
+                                    for u in imgs {
+                                        img_urls.push(u.clone());
+                                    }
+                                }
+                                for eid in crate::net::chat_adv::extract_custom_emoji_ids(&m.text) {
+                                    emoji_urls.push((eid.clone(), crate::net::chat_adv::custom_emoji_url(&eid)));
+                                }
+                            }
+                            if let Some(ref mut ca) = app.chat_adv {
+                                ca.ensure_emojis_loaded(chat_tok.as_deref(), &room_h, ctx);
+                                ca.trigger_gif_search_if_due(ctx);
+                                if ca.gif_picker_open {
+                                    for g in &ca.gif_results {
+                                        img_urls.push(g.preview_url.clone());
+                                    }
+                                }
+                                if ca.emoji_picker_open {
+                                    if let Some(ref set) = ca.emoji_set {
+                                        for src in &set.sources {
+                                            for em in &src.emojis {
+                                                let u = if em.url.is_empty() {
+                                                    crate::net::chat_adv::custom_emoji_url(&em.id)
+                                                } else {
+                                                    em.url.clone()
+                                                };
+                                                emoji_urls.push((em.id.clone(), u));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for u in img_urls {
+                                if !chat_adv_imgs.contains_key(&u) {
+                                    if let Some(pair) = app.resolve_image_sized(&u, 320) {
+                                        chat_adv_imgs.insert(u, pair);
+                                    }
+                                }
+                            }
+                            for (eid, url) in emoji_urls {
+                                if !chat_adv_emojis.contains_key(&eid) {
+                                    if let Some(tid) = app.resolve_and_load_image(&url, 64) {
+                                        chat_adv_emojis.insert(eid, tid);
+                                    }
+                                }
+                            }
+                        }
+
+                        #[cfg(feature = "mod_ferramentas")]
+                        let has_tools_mod = app.has_modification(MOD_FERRAMENTAS);
+
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let chat_adv_opt = if has_chat_adv {
+                            app.chat_adv.as_deref_mut().map(|st| crate::ui::chat_panel::ChatAdvPanelInput {
+                                state: st,
+                                image_textures: &chat_adv_imgs,
+                                custom_emojis: &chat_adv_emojis,
+                                can_gif,
+                                can_image,
+                                can_custom_emoji: true,
+                            })
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "mod_chat_avancado"))]
+                        let chat_adv_opt = {
+                            let _ = (can_gif, can_image);
+                            None
+                        };
+
                         #[cfg(feature = "mod_ferramentas")]
                         let act = {
-                            let has_tools_mod = app.has_modification(MOD_FERRAMENTAS);
                             let tools_opt = if has_tools_mod {
                                 app.room_tools.as_deref_mut()
                             } else {
@@ -666,6 +1020,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                 self_uid_clone.as_deref(),
                                 is_mgr,
                                 can_tools,
+                                can_chat,
+                                chat_adv_opt,
                             )
                         };
                         #[cfg(not(feature = "mod_ferramentas"))]
@@ -682,6 +1038,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                             self_uid_clone.as_deref(),
                             is_mgr,
                             can_tools,
+                            can_chat,
+                            chat_adv_opt,
                         );
 
                         if act.clear_reply {
@@ -693,6 +1051,46 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                         if let Some(text) = act.send_text {
                             app.send_chat(text, act.reply_to);
                             app.chat_reply_to = None;
+                        }
+                        #[cfg(feature = "mod_chat_avancado")]
+                        {
+                            if let Some((gif_url, r_to)) = act.send_gif {
+                                app.send_gif(gif_url, r_to);
+                                app.chat_reply_to = None;
+                            }
+                            if act.pick_files {
+                                if let Some(ref mut ca) = app.chat_adv {
+                                    ca.start_pick_files(ctx);
+                                }
+                            }
+                            if let Some((caption, r_to)) = act.send_media {
+                                let tok = app.effective_chat_auth_token();
+                                let room_h = app.current_room.clone().unwrap_or_default();
+                                let cid = app.self_id.clone().unwrap_or_default();
+                                if let Some(ref mut ca) = app.chat_adv {
+                                    if ca.send_pending_media(tok.as_deref(), &room_h, &cid, caption, r_to, ctx) {
+                                        app.chat_reply_to = None;
+                                    }
+                                }
+                            }
+                            for vo_id in act.fetch_view_once {
+                                let tok = app.effective_chat_auth_token();
+                                if let Some(ref mut ca) = app.chat_adv {
+                                    ca.request_view_once_status(tok.as_deref(), &vo_id, ctx);
+                                }
+                            }
+                            if let Some((vo_id, title)) = act.open_view_once {
+                                let tok = app.effective_chat_auth_token();
+                                let wm_lbl = app.effective_name().to_string();
+                                if let Some(ref mut ca) = app.chat_adv {
+                                    ca.request_open_view_once(tok.as_deref(), &vo_id, &title, &wm_lbl, ctx);
+                                }
+                            }
+                            if let Some(lb_url) = act.open_lightbox {
+                                if let Some(ref mut ca) = app.chat_adv {
+                                    ca.lightbox_url = Some(lb_url);
+                                }
+                            }
                         }
                         #[cfg(feature = "mod_ferramentas")]
                         {
@@ -746,41 +1144,62 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 ui.set_min_size(Vec2::new(ui.available_width(), stage_h));
                 let stage_bounds = ui.available_rect_before_wrap();
                 app.stage_rect = Some(stage_bounds);
-                if let Some(ref music) = app.room_music {
-                    egui::Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Musica na sala:")
-                                        .semibold()
-                                        .color(EMERALD),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        music
-                                            .title
-                                            .as_deref()
-                                            .or(music.video_id.as_deref())
-                                            .unwrap_or("Tocando"),
-                                    )
-                                    .color(TEXT_PRIMARY),
-                                );
-                                ui.label(
-                                    RichText::new(if music.playing {
-                                        "(Reproduzindo)"
-                                    } else {
-                                        "(Pausada)"
-                                    })
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                                );
-                            });
-                        });
+                #[cfg(feature = "mod_temas")]
+                if app.has_modification(crate::config::MOD_TEMAS) {
+                    crate::ui::themes_view::paint_stage_theme_background(app, ui, stage_bounds);
+                }
+                #[cfg(feature = "mod_gravacao")]
+                if app.has_modification(crate::config::MOD_GRAVACAO) {
+                    crate::ui::recording_modal::render_recording_banner(app, ui);
+                }
+                #[cfg(feature = "mod_midia_sala")]
+                let handled_music_bar = if app.has_modification(crate::config::MOD_MIDIA_SALA) && app.room_music.is_some() {
+                    crate::ui::room_media_view::render_music_bar(app, ui);
                     ui.add_space(6.0);
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "mod_midia_sala"))]
+                let handled_music_bar = false;
+
+                if !handled_music_bar {
+                    if let Some(ref music) = app.room_music {
+                        egui::Frame::none()
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Musica na sala:")
+                                            .semibold()
+                                            .color(EMERALD),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            music
+                                                .title
+                                                .as_deref()
+                                                .or(music.video_id.as_deref())
+                                                .unwrap_or("Tocando"),
+                                        )
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(if music.playing {
+                                            "(Reproduzindo)"
+                                        } else {
+                                            "(Pausada)"
+                                        })
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
                 }
 
                 if tiles.is_empty() {
@@ -848,6 +1267,44 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         });
 
     render_participant_context_menu(app, ctx, participant_menu_opened_this_frame);
+
+    if app.room_capture_protected && app.room_capture_watermark {
+        paint_capture_watermark(app, ctx);
+    }
+}
+
+fn paint_capture_watermark(app: &GoLiveLiteApp, ctx: &egui::Context) {
+    let label = app
+        .logged_account
+        .as_ref()
+        .map(|a| format!("@{} • Go Live", a.username))
+        .unwrap_or_else(|| format!("{} • Go Live", app.effective_name()));
+    let sr = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("golive_capture_watermark"),
+    ));
+    let font = egui::FontId::proportional(15.0);
+    let col = Color32::from_white_alpha(14);
+    let step_x = 260.0;
+    let step_y = 140.0;
+    let mut row = 0usize;
+    let mut y = sr.top() + 36.0;
+    while y < sr.bottom() {
+        let mut x = sr.left() + if row % 2 == 1 { 120.0 } else { 30.0 };
+        while x < sr.right() {
+            painter.text(
+                egui::pos2(x, y),
+                egui::Align2::LEFT_TOP,
+                &label,
+                font.clone(),
+                col,
+            );
+            x += step_x;
+        }
+        y += step_y;
+        row += 1;
+    }
 }
 
 fn render_participant_context_menu(
@@ -1044,6 +1501,58 @@ fn render_participant_context_menu(
                                 }
                             } else {
                                 app.open_profile_guest(raw_name.clone(), av_url.clone());
+                            }
+                        }
+
+                        // "Adicionar amigo" / "Remover pedido": apenas com `amigos` ativo para contas
+                        #[cfg(feature = "mod_amigos")]
+                        if !is_self && app.has_modification(crate::config::MOD_AMIGOS) && app.logged_account.is_some() {
+                            if let Some(uid) = user_id.clone().filter(|u| !u.starts_with("guest:") && is_guest != Some(true)) {
+                                use crate::ui::friends_view::FriendState;
+                                let rel = app
+                                    .amigos
+                                    .as_ref()
+                                    .map(|st| st.relationship_with(&uid))
+                                    .unwrap_or(FriendState::Unknown);
+                                if matches!(rel, FriendState::None | FriendState::Unknown | FriendState::Incoming) {
+                                    let label = if rel == FriendState::Incoming {
+                                        "Aceitar amizade"
+                                    } else {
+                                        "Adicionar amigo"
+                                    };
+                                    if render_participant_menu_btn(ui, label, EMERALD_BRIGHT, Some(icons::paint_user_plus)) {
+                                        app.participant_menu_peer_id = None;
+                                        app.participant_menu_pos = None;
+                                        if let Some(tok) = app.config.account_token.clone() {
+                                            app.start_amigos();
+                                            if let Some(ref mut am) = app.amigos {
+                                                let act = if rel == FriendState::Incoming {
+                                                    crate::net::social::SocialAction::Accept
+                                                } else {
+                                                    crate::net::social::SocialAction::Add
+                                                };
+                                                am.act(&tok, ctx, &uid, act, false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // "Enviar mensagem" (`MemberActionsMenu` do site): so para contas, com a
+                        // modificacao de mensagens diretas instalada.
+                        #[cfg(feature = "mod_mensagens")]
+                        if !is_self && app.has_modification(crate::config::MOD_MENSAGENS) {
+                            if let Some(uid) = user_id.clone().filter(|u| !u.starts_with("guest:") && is_guest != Some(true)) {
+                                if render_participant_menu_btn(ui, "Enviar mensagem", TEXT_PRIMARY, Some(icons::paint_chat_bubble)) {
+                                    app.participant_menu_peer_id = None;
+                                    app.participant_menu_pos = None;
+                                    let tok = app.config.account_token.clone();
+                                    let ctx2 = ctx.clone();
+                                    app.dm_mod
+                                        .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+                                        .open_dm_with(&uid, &raw_name, tok, &ctx2);
+                                }
                             }
                         }
 
@@ -1248,23 +1757,37 @@ fn render_empty_stage_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egu
                 ui.add_space(8.0 + 12.0);
 
                 // Botao principal: h-12 rounded-xl bg-emerald-600 text-base font-semibold.
-                let (sh_rect, sh_resp) =
-                    ui.allocate_exact_size(Vec2::new(block_w, 48.0), Sense::click());
+                let can_screen = app.is_room_manager() || app.room_permissions.screen;
+                let can_camera = app.is_room_manager() || app.room_permissions.camera;
+                let (sh_rect, sh_resp) = ui.allocate_exact_size(
+                    Vec2::new(block_w, 48.0),
+                    if can_screen { Sense::click() } else { Sense::hover() },
+                );
                 ui.painter().rect_filled(
                     sh_rect,
                     Rounding::same(20.0),
-                    if sh_resp.hovered() { Color32::from_rgb(4, 120, 87) } else { EMERALD },
+                    if !can_screen {
+                        Color32::from_rgb(38, 44, 54)
+                    } else if sh_resp.hovered() {
+                        Color32::from_rgb(4, 120, 87)
+                    } else {
+                        EMERALD
+                    },
                 );
                 paint_icon_label_centered(
                     ui,
                     sh_rect,
-                    "Compartilhar tela",
+                    if can_screen { "Compartilhar tela" } else { "Tela bloqueada" },
                     16.0,
-                    Color32::WHITE,
+                    if can_screen { Color32::WHITE } else { TEXT_MUTED },
                     |p, c, col| icons::paint_screen(p, c, 20.0, col),
                 );
-                if sh_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    app.open_share_picker();
+                if can_screen {
+                    if sh_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        app.open_share_picker();
+                    }
+                } else {
+                    sh_resp.on_hover_text("Desativado pelo dono da sala");
                 }
 
                 // Grade 2 colunas gap-2; o ultimo item sozinho ocupa as duas.
@@ -1312,10 +1835,23 @@ fn render_empty_stage_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egu
                     });
                 }
                 match clicked {
-                    Some(Act::Camera) => app.toggle_camera(),
-                    // Fonte de video e musica ainda nao existem no Lite: abrem a sala no site.
+                    Some(Act::Camera) => {
+                        if can_camera {
+                            app.toggle_camera();
+                        }
+                    }
                     Some(Act::VideoSource) | Some(Act::Music) => {
-                        crate::ui::external_link::request(&app.room_invite_url())
+                        #[cfg(feature = "mod_midia_sala")]
+                        if app.has_modification(crate::config::MOD_MIDIA_SALA) {
+                            let rm = app.room_media_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::room_media_view::RoomMediaModState::new())
+                            });
+                            rm.open = true;
+                        } else {
+                            crate::ui::external_link::request(&app.room_invite_url());
+                        }
+                        #[cfg(not(feature = "mod_midia_sala"))]
+                        crate::ui::external_link::request(&app.room_invite_url());
                     }
                     #[cfg(feature = "mod_ferramentas")]
                     Some(Act::Tools) => {
@@ -1502,6 +2038,8 @@ fn render_bottom_call_dock(
                     dock_divider(ui);
 
                     // 3. Tela: verde para comecar, vermelho enquanto transmite.
+                    let can_screen = app.is_room_manager() || app.room_permissions.screen;
+                    let can_camera = app.is_room_manager() || app.room_permissions.camera;
                     let active_screens = app.active_screen_slots.len();
                     if active_screens > 0 {
                         let (pill_rect, seg_stop, seg_qual, seg_add) =
@@ -1516,22 +2054,22 @@ fn render_bottom_call_dock(
                             app.show_stop_screens_popover = false;
                             app.show_stream_quality_modal = !app.show_stream_quality_modal;
                         }
-                        if seg_add {
+                        if seg_add && can_screen {
                             app.open_share_picker();
                         }
                     } else {
                         app.show_stop_screens_popover = false;
                         let (scr_main, scr_arrow) = render_split_dock_pill(
                             ui,
-                            DOCK_NEUTRAL,
+                            if can_screen { DOCK_NEUTRAL } else { Color32::from_rgb(38, 44, 54) },
                             Stroke::NONE,
-                            "Compartilhar tela ou janela",
+                            if can_screen { "Compartilhar tela ou janela" } else { "Tela desativada pelo dono da sala" },
                             "Qualidade da transmissão",
-                            |p, c| icons::paint_screen(p, c, 18.0, Color32::WHITE),
+                            |p, c| icons::paint_screen(p, c, 18.0, if can_screen { Color32::WHITE } else { TEXT_MUTED }),
                             |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
                             false,
                         );
-                        if scr_main {
+                        if scr_main && can_screen {
                             app.open_share_picker();
                         }
                         if scr_arrow {
@@ -1543,18 +2081,18 @@ fn render_bottom_call_dock(
                     let cam_on = app.camera_active;
                     let (cam_arrow, cam_main) = render_split_dock_pill(
                         ui,
-                        if cam_on { RED } else { DOCK_NEUTRAL },
+                        if cam_on { RED } else if can_camera { DOCK_NEUTRAL } else { Color32::from_rgb(38, 44, 54) },
                         Stroke::NONE,
                         "Qualidade de vídeo",
-                        if cam_on { "Parar câmera" } else { "Compartilhar câmera" },
+                        if cam_on { "Parar câmera" } else if can_camera { "Compartilhar câmera" } else { "Câmera desativada pelo dono da sala" },
                         |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
-                        |p, c| icons::paint_camera(p, c, 18.0, Color32::WHITE),
+                        |p, c| icons::paint_camera(p, c, 18.0, if cam_on || can_camera { Color32::WHITE } else { TEXT_MUTED }),
                         true,
                     );
                     if cam_arrow {
                         app.show_stream_quality_modal = !app.show_stream_quality_modal;
                     }
-                    if cam_main {
+                    if cam_main && (cam_on || can_camera) {
                         app.toggle_camera();
                     }
 
@@ -1583,6 +2121,7 @@ fn render_bottom_call_dock(
                             app.enabled_grid_preview_tiles.clear();
                         }
                         app.config.save();
+                        app.sync_video_render_policies();
                     }
 
                     dock_divider(ui);
@@ -2230,14 +2769,19 @@ fn render_tile_stage_or_grid(
 
     let mut open_stats_anchor: Option<(MediaTileEntry, egui::Rect)> = None;
 
-    let focused_idx = app
-        .focused_tile_id
+    let hyperfocus_idx = app
+        .hyperfocus_tile_id
         .as_ref()
-        .and_then(|fid| tiles.iter().position(|t| &t.tile_id == fid));
+        .and_then(|hfid| tiles.iter().position(|t| &t.tile_id == hfid));
+    let focused_idx = hyperfocus_idx.or_else(|| {
+        app.focused_tile_id
+            .as_ref()
+            .and_then(|fid| tiles.iter().position(|t| &t.tile_id == fid))
+    });
 
     if let Some(fidx) = focused_idx {
         let total = ui.available_size();
-        let has_strip = tiles.len() > 1;
+        let has_strip = tiles.len() > 1 && hyperfocus_idx.is_none();
         let stage_h = if has_strip {
             (total.y - 135.0).max(200.0)
         } else {
@@ -2340,6 +2884,7 @@ fn render_tile_stage_or_grid(
                         app.enabled_grid_preview_tiles.clear();
                     }
                     app.config.save();
+                    app.sync_video_render_policies();
                 }
             });
         });
@@ -2449,6 +2994,104 @@ fn tile_reaction_target(tile: &MediaTileEntry, self_id: Option<&str>) -> String 
     tile.tile_id.clone()
 }
 
+#[cfg(feature = "mod_gravacao")]
+fn handle_toggle_tile_record(app: &mut GoLiveLiteApp, tile: &MediaTileEntry) {
+    let is_mgr = app.is_room_manager();
+    let allowed_rec = is_mgr || app.room_permissions.recording;
+    let protected = app.room_capture_protected;
+    let mut ws_notices = Vec::new();
+    {
+        let rec = app
+            .recording_mod
+            .get_or_insert_with(|| Box::new(crate::media::recorder::RecordingModState::new()));
+        if rec.is_recording_tile(&tile.tile_id) {
+            if let Some(msg) = rec.stop() {
+                ws_notices.push(msg);
+            }
+        } else {
+            if rec.is_recording() {
+                if let Some(msg) = rec.stop() {
+                    ws_notices.push(msg);
+                }
+            }
+            let ch = tile
+                .channel
+                .clone()
+                .unwrap_or_else(|| "screen".to_string());
+            if let Some(msg) = rec.start_tile_recording(
+                tile.tile_id.clone(),
+                tile.title.clone(),
+                tile.peer_id.clone(),
+                ch,
+                protected,
+                allowed_rec,
+            ) {
+                ws_notices.push(msg);
+            }
+        }
+    }
+    for msg in ws_notices {
+        app.send_ws_json(msg);
+    }
+    app.sync_video_render_policies();
+}
+
+#[cfg(feature = "mod_gravacao")]
+fn handle_save_tile_clip(app: &mut GoLiveLiteApp, tile: &MediaTileEntry) {
+    let is_mgr = app.is_room_manager();
+    let allowed_clips = is_mgr || app.room_permissions.clips;
+    let protected = app.room_capture_protected;
+    if !app.config.clips_buffer_enabled {
+        app.config.clips_buffer_enabled = true;
+        app.config.save();
+        let rec = app
+            .recording_mod
+            .get_or_insert_with(|| Box::new(crate::media::recorder::RecordingModState::new()));
+        rec.clip_tile_id = Some(tile.tile_id.clone());
+        rec.error_msg = None;
+        rec.status_msg = Some(
+            "Buffer de clipes 30s ativado! Aguarde alguns segundos e clique na tesoura novamente."
+                .to_string(),
+        );
+        app.sync_video_render_policies();
+        return;
+    }
+    let rec = app
+        .recording_mod
+        .get_or_insert_with(|| Box::new(crate::media::recorder::RecordingModState::new()));
+    rec.save_tile_clip(&tile.tile_id, 30, allowed_clips, protected);
+}
+
+#[cfg(feature = "mod_controle_remoto")]
+fn handle_toggle_remote_ctrl(app: &mut GoLiveLiteApp, tile: &MediaTileEntry) {
+    let Some(ref pid) = tile.peer_id else {
+        return;
+    };
+    let peer_name = app
+        .peers
+        .iter()
+        .find(|p| &p.id == pid)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| tile.title.clone());
+    let sig_tx = app.sig_sender();
+    let rc = app
+        .remote_ctrl_mod
+        .get_or_insert_with(|| Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new()));
+    rc.selected_target_peer_id = Some(pid.clone());
+    let already_this_peer = matches!(
+        &rc.role,
+        crate::net::remote_ctrl::RemoteControlRole::Controlling { peer_id, .. }
+            | crate::net::remote_ctrl::RemoteControlRole::Connecting { peer_id, .. }
+            | crate::net::remote_ctrl::RemoteControlRole::Requesting { peer_id, .. }
+            if peer_id == pid
+    );
+    if already_this_peer {
+        rc.stop_session(&sig_tx);
+    } else {
+        rc.request_control(pid, &peer_name, &sig_tx);
+    }
+}
+
 fn render_single_tile_entry(
     app: &mut GoLiveLiteApp,
     ui: &mut egui::Ui,
@@ -2476,8 +3119,6 @@ fn render_single_tile_entry(
     } else {
         None
     };
-    // Tamanho do quadro, para a camada de "Anotar na tela" achar a area real do video.
-    let tex_size = tex.map(|t| t.size_vec2());
     let vol = tile
         .volume_key
         .as_ref()
@@ -2491,8 +3132,72 @@ fn render_single_tile_entry(
     let show_stats_button = tile.channel.is_some() && !tile.is_stopped_by_us;
     let stats_open = app.open_stats_tile_id.as_deref() == Some(tile.tile_id.as_str());
 
+    let is_hyperfocused = app.hyperfocus_tile_id.as_deref() == Some(tile.tile_id.as_str());
     let is_fullscreen = app.fullscreen_tile_id.as_deref() == Some(tile.tile_id.as_str());
     let is_pip = app.pip_tile_id.as_deref() == Some(tile.tile_id.as_str());
+    let orientation = app
+        .tile_orientations
+        .get(&tile.tile_id)
+        .copied()
+        .unwrap_or_default();
+    let orientation_popover_open =
+        app.open_orientation_tile_id.as_deref() == Some(tile.tile_id.as_str());
+    let zoom = app.tile_zooms.get(&tile.tile_id).copied().unwrap_or(1.0);
+    let obs_copied_recently = app
+        .obs_copied_tile_until
+        .as_ref()
+        .is_some_and(|(id, until)| id == &tile.tile_id && *until > now_epoch_ms());
+    let show_obs_button = app.current_room.is_some() && !tile.is_stopped_by_us;
+
+    #[cfg(feature = "mod_gravacao")]
+    let (show_record_button, is_recording_this_tile, recording_elapsed_secs, show_clip_button, clip_ready) = {
+        let has_rec_mod = app.has_modification(MOD_GRAVACAO);
+        let is_mgr = app.is_room_manager();
+        let allowed_rec =
+            !app.room_capture_protected && (is_mgr || app.room_permissions.recording);
+        let allowed_clips = !app.room_capture_protected && (is_mgr || app.room_permissions.clips);
+        let (rec_this, elapsed, ready) = app
+            .recording_mod
+            .as_ref()
+            .map(|r| {
+                (
+                    r.is_recording_tile(&tile.tile_id),
+                    r.active_duration_secs(),
+                    app.config.clips_buffer_enabled && r.clip_buffer_secs() >= 0.5,
+                )
+            })
+            .unwrap_or((false, 0, false));
+        (
+            has_rec_mod && allowed_rec && !tile.is_stopped_by_us,
+            rec_this,
+            elapsed,
+            has_rec_mod && allowed_clips && !tile.is_stopped_by_us,
+            ready,
+        )
+    };
+    #[cfg(not(feature = "mod_gravacao"))]
+    let (show_record_button, is_recording_this_tile, recording_elapsed_secs, show_clip_button, clip_ready) =
+        (false, false, 0u64, false, false);
+
+    #[cfg(feature = "mod_controle_remoto")]
+    let (show_remote_ctrl_button, remote_ctrl_active) = {
+        let show = app.has_modification(MOD_CONTROLE_REMOTO)
+            && !tile.is_self
+            && tile.peer_id.is_some()
+            && tile.channel.as_deref() != Some("camera")
+            && !tile.is_stopped_by_us;
+        let active = app.remote_ctrl_mod.as_ref().is_some_and(|rc| {
+            matches!(
+                &rc.role,
+                crate::net::remote_ctrl::RemoteControlRole::Controlling { peer_id, .. }
+                | crate::net::remote_ctrl::RemoteControlRole::Requesting { peer_id, .. }
+                if tile.peer_id.as_deref() == Some(peer_id.as_str())
+            )
+        });
+        (show, active)
+    };
+    #[cfg(not(feature = "mod_controle_remoto"))]
+    let (show_remote_ctrl_button, remote_ctrl_active) = (false, false);
     #[cfg(feature = "mod_ferramentas")]
     let (reactions_tid, rx_target, rx_picker_open, rx_tuples) = {
         let reactions_tid = if app.has_modification(MOD_FERRAMENTAS) {
@@ -2538,6 +3243,35 @@ fn render_single_tile_entry(
         bool,
         Vec<(&str, &str, f32, f32)>,
     ) = (None, false, Vec::new());
+    // "Anotar na tela": a camada existe com a ferramenta aberta; o lapis, para quem pode usar.
+    #[cfg(feature = "mod_ferramentas")]
+    let (annotate_layer, annotate_button) = if app.has_modification(MOD_FERRAMENTAS) {
+        let is_mgr = app.is_room_manager();
+        app.room_tools
+            .as_ref()
+            .map(|rt| crate::ui::room_tools_modal::annotate_tile_state(rt, &rx_target, app.self_user_id.as_deref(), is_mgr))
+            .unwrap_or((false, None))
+    } else {
+        (false, None)
+    };
+    #[cfg(not(feature = "mod_ferramentas"))]
+    let (annotate_layer, annotate_button) = (false, None::<bool>);
+
+    #[cfg(feature = "mod_gravacao")]
+    let being_recorded_by: Option<String> = if tile.is_self && app.has_modification(MOD_GRAVACAO) {
+        app.recording_mod.as_ref().and_then(|rm| {
+            let ch = tile.channel.as_deref();
+            rm.active_recorders
+                .iter()
+                .find(|r| ch.is_some_and(|c| c == r.channel) || r.channel == "screen")
+                .or_else(|| rm.active_recorders.first())
+                .map(|r| r.name.clone())
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "mod_gravacao"))]
+    let being_recorded_by: Option<String> = None;
 
     let interaction = render_video_tile(
         ui,
@@ -2548,6 +3282,7 @@ fn render_single_tile_entry(
             texture: tex,
             is_self: tile.is_self,
             is_focused,
+            is_hyperfocused,
             is_fullscreen,
             is_pip,
             is_stopped_by_us: tile.is_stopped_by_us,
@@ -2560,10 +3295,25 @@ fn render_single_tile_entry(
             allow_audio_controls: tile.volume_key.is_some(),
             show_stats_button,
             stats_open,
+            show_obs_button,
+            obs_copied_recently,
+            show_record_button,
+            is_recording_this_tile,
+            recording_elapsed_secs,
+            being_recorded_by: being_recorded_by.as_deref(),
+            show_clip_button,
+            clip_ready,
+            show_remote_ctrl_button,
+            remote_ctrl_active,
+            orientation,
+            orientation_popover_open,
+            zoom,
             show_reaction_btn: reactions_tid.is_some(),
             reaction_picker_open: rx_picker_open,
             floating_reactions: &rx_tuples,
             resolution_label: tile.resolution_label.clone(),
+            annotate_layer,
+            annotate_button,
         },
         size,
     );
@@ -2593,23 +3343,30 @@ fn render_single_tile_entry(
             ));
         }
         // "Anotar na tela": tracos sobre esta midia (so com a ferramenta aberta na sala).
-        if interaction.video_rect != egui::Rect::NOTHING
-            && app.room_tools.as_ref().is_some_and(|rt| rt.tools.iter().any(|t| t.kind == "annotate"))
-        {
-            let content = match tex_size {
-                Some(sz) if sz.x > 0.0 && sz.y > 0.0 => {
-                    let r = interaction.video_rect;
-                    let scale = (r.width() / sz.x).min(r.height() / sz.y);
-                    egui::Rect::from_center_size(r.center(), sz * scale)
-                }
-                _ => interaction.video_rect,
-            };
-            let is_mgr = app.is_room_manager();
+        if interaction.toggle_annotate {
+            if let Some(ref mut rt) = app.room_tools {
+                crate::ui::room_tools_modal::toggle_annotating(rt, &rx_target);
+            }
+        }
+        if let Some(slot) = interaction.annotate_slot {
             let self_uid = app.self_user_id.clone();
-            let cmd = app.room_tools.as_mut().and_then(|rt| {
-                crate::ui::room_tools_modal::render_annotation_layer(rt, ui, &rx_target, content, self_uid.as_deref(), is_mgr)
-            });
-            if let Some(cmd) = cmd {
+            let cmds = app
+                .room_tools
+                .as_mut()
+                .map(|rt| {
+                    crate::ui::room_tools_modal::render_annotation_layer(
+                        rt,
+                        ui.painter(),
+                        &rx_target,
+                        interaction.video_rect,
+                        interaction.annotate_content,
+                        slot,
+                        interaction.annotate_draw.as_ref(),
+                        self_uid.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
+            for cmd in cmds {
                 app.send_tool_json(cmd);
             }
         }
@@ -2637,12 +3394,91 @@ fn render_single_tile_entry(
         app.toggle_pip(tile.tile_id.clone(), ui.ctx());
     }
 
+    if interaction.copy_obs_url {
+        app.copy_obs_source_url(tile, ui.ctx());
+    }
+    if interaction.toggle_orientation_popover {
+        if orientation_popover_open {
+            app.open_orientation_tile_id = None;
+        } else {
+            app.open_orientation_tile_id = Some(tile.tile_id.clone());
+        }
+    } else if interaction.close_orientation_popover
+        && app.open_orientation_tile_id.as_deref() == Some(tile.tile_id.as_str())
+    {
+        app.open_orientation_tile_id = None;
+    }
+    if let Some(new_ori) = interaction.new_orientation {
+        if new_ori.is_default() {
+            app.tile_orientations.remove(&tile.tile_id);
+        } else {
+            app.tile_orientations.insert(tile.tile_id.clone(), new_ori);
+        }
+    }
+    if let Some(new_z) = interaction.new_zoom {
+        if (new_z - 1.0).abs() < 0.05 {
+            app.tile_zooms.remove(&tile.tile_id);
+        } else {
+            app.tile_zooms
+                .insert(tile.tile_id.clone(), new_z.clamp(1.0, 3.0));
+        }
+    }
+
+    #[cfg(feature = "mod_gravacao")]
+    {
+        if interaction.toggle_tile_record {
+            handle_toggle_tile_record(app, tile);
+        }
+        if interaction.save_tile_clip {
+            handle_save_tile_clip(app, tile);
+        }
+    }
+    #[cfg(not(feature = "mod_gravacao"))]
+    let _ = (interaction.toggle_tile_record, interaction.save_tile_clip);
+
+    #[cfg(feature = "mod_controle_remoto")]
+    {
+        if interaction.toggle_remote_ctrl {
+            handle_toggle_remote_ctrl(app, tile);
+        }
+        if !tile.is_self && tile.channel.as_deref() != Some("camera") {
+            if let Some(ref pid) = tile.peer_id {
+                let vr = if interaction.annotate_content != Rect::NOTHING {
+                    interaction.annotate_content
+                } else {
+                    interaction.video_rect
+                };
+                crate::ui::remote_ctrl_view::handle_controlled_tile_input(app, ui, pid, vr);
+            }
+        }
+    }
+    #[cfg(not(feature = "mod_controle_remoto"))]
+    let _ = interaction.toggle_remote_ctrl;
+
+    if interaction.toggle_hyperfocus {
+        if is_hyperfocused {
+            app.hyperfocus_tile_id = None;
+        } else {
+            app.focused_tile_id = None;
+            app.hyperfocus_tile_id = Some(tile.tile_id.clone());
+        }
+        app.sync_video_render_policies();
+    }
+
+    if interaction.reconnect_stream {
+        if let (Some(ch), Some(pid)) = (&tile.channel, &tile.peer_id) {
+            app.request_reconnect_peer(ch.clone(), pid.clone());
+        }
+    }
+
     if interaction.toggle_focus {
+        app.hyperfocus_tile_id = None;
         if is_focused {
             app.focused_tile_id = None;
         } else {
             app.focused_tile_id = Some(tile.tile_id.clone());
         }
+        app.sync_video_render_policies();
     }
     if interaction.stop_self_share {
         if tile.channel.as_deref() == Some("camera") {
@@ -2858,11 +3694,55 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
     let mut exit_fs = false;
     let mut toggle_pip = false;
     let mut toggle_stats = false;
+    let mut copy_obs = false;
+    let mut toggle_record = false;
+    let mut save_clip = false;
+    let mut toggle_mic = false;
+    let mut toggle_deafen = false;
     let mut stop_self = false;
     let mut stop_watching = false;
     let mut toggle_mute = false;
     let mut new_volume: Option<f32> = None;
     let mut video_rect = Rect::NOTHING;
+    let orientation = app
+        .tile_orientations
+        .get(&tile.tile_id)
+        .copied()
+        .unwrap_or_default();
+    let zoom = app.tile_zooms.get(&tile.tile_id).copied().unwrap_or(1.0);
+    let obs_copied_recently = app
+        .obs_copied_tile_until
+        .as_ref()
+        .is_some_and(|(id, until)| id == &tile.tile_id && *until > now_epoch_ms());
+    let mic_on = app.mic.state.enabled.load(Ordering::Relaxed);
+    let deaf = app.mixer.deafened.load(Ordering::Relaxed);
+    #[cfg(feature = "mod_gravacao")]
+    let (show_record_button, is_recording_this_tile, show_clip_button, clip_ready) = {
+        let has_rec_mod = app.has_modification(MOD_GRAVACAO);
+        let is_mgr = app.is_room_manager();
+        let allowed_rec =
+            !app.room_capture_protected && (is_mgr || app.room_permissions.recording);
+        let allowed_clips = !app.room_capture_protected && (is_mgr || app.room_permissions.clips);
+        let (rec_this, ready) = app
+            .recording_mod
+            .as_ref()
+            .map(|r| {
+                (
+                    r.is_recording_tile(&tile.tile_id),
+                    app.config.clips_buffer_enabled && r.clip_buffer_secs() >= 0.5,
+                )
+            })
+            .unwrap_or((false, false));
+        (
+            has_rec_mod && allowed_rec && !tile.is_stopped_by_us,
+            rec_this,
+            has_rec_mod && allowed_clips && !tile.is_stopped_by_us,
+            ready,
+        )
+    };
+    #[cfg(not(feature = "mod_gravacao"))]
+    let (show_record_button, is_recording_this_tile, show_clip_button, clip_ready) =
+        (false, false, false, false);
     #[cfg(feature = "mod_ferramentas")]
     let reactions_tid = if app.has_modification(MOD_FERRAMENTAS) {
         app.room_tools
@@ -2901,6 +3781,21 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
         .texture_pool
         .get(&tile.texture_key)
         .map(|t| (t.id(), t.size_vec2()));
+    // "Anotar na tela" tambem em tela cheia (o `AnnotationLayer` do site fica no tile em qualquer modo).
+    #[cfg(feature = "mod_ferramentas")]
+    let (annotate_layer, annotate_button) = if app.has_modification(MOD_FERRAMENTAS) {
+        let is_mgr = app.is_room_manager();
+        app.room_tools
+            .as_ref()
+            .map(|rt| crate::ui::room_tools_modal::annotate_tile_state(rt, &rx_target, app.self_user_id.as_deref(), is_mgr))
+            .unwrap_or((false, None))
+    } else {
+        (false, None)
+    };
+    #[cfg(not(feature = "mod_ferramentas"))]
+    let (annotate_layer, annotate_button) = (false, None::<bool>);
+    let mut toggle_annotate = false;
+    let mut fs_annot: Option<(Rect, Rect, egui::layers::ShapeIdx, Option<egui::Response>, egui::Painter)> = None;
 
     egui::CentralPanel::default()
         .frame(
@@ -2931,14 +3826,20 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
                     TEXT_SECONDARY,
                 );
             } else if let Some((tid, tsz)) = tex_info {
-                let fit = fit_aspect(tsz, rect.size());
-                let img_rect = Rect::from_center_size(rect.center(), fit);
-                ui.painter().image(
+                let img_rect = paint_video_texture_transformed(
+                    ui.painter(),
+                    rect,
                     tid,
-                    img_rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
+                    tsz,
+                    orientation,
+                    zoom,
                 );
+                if annotate_layer {
+                    let slot = ui.painter().add(egui::Shape::Noop);
+                    let draw = (annotate_button == Some(true))
+                        .then(|| ui.interact(rect, ui.id().with("fs_annotate_draw"), Sense::click_and_drag()));
+                    fs_annot = Some((rect, img_rect, slot, draw, ui.painter().clone()));
+                }
             } else if let Some(ref note) = tile.placeholder_note {
                 ui.painter().text(
                     rect.center(),
@@ -3098,6 +3999,110 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
                     overlay_interacted |= str_r.hovered() || str_r.clicked();
                     if str_r.clicked() {
                         toggle_stats = true;
+                    }
+                }
+
+                if app.current_room.is_some() && !tile.is_stopped_by_us {
+                    let obs_r = icons::media_overlay_circle_button(
+                        &mut tr_ui,
+                        btn_d,
+                        if obs_copied_recently { EMERALD } else { dark_circle },
+                        if obs_copied_recently {
+                            "Link Fonte OBS copiado!"
+                        } else {
+                            "Copiar link Fonte OBS / Stream"
+                        },
+                        |p, c, col| icons::paint_obs_source(p, c, icon_sz, col),
+                        Color32::WHITE,
+                    );
+                    overlay_interacted |= obs_r.hovered() || obs_r.clicked();
+                    if obs_r.clicked() {
+                        copy_obs = true;
+                    }
+                }
+
+                if show_clip_button {
+                    let clip_r = icons::media_overlay_circle_button(
+                        &mut tr_ui,
+                        btn_d,
+                        if clip_ready {
+                            Color32::from_rgba_unmultiplied(37, 99, 235, 225)
+                        } else {
+                            dark_circle
+                        },
+                        "Salvar clipe de video (30s)",
+                        |p, c, col| icons::paint_scissors(p, c, icon_sz, col),
+                        Color32::WHITE,
+                    );
+                    overlay_interacted |= clip_r.hovered() || clip_r.clicked();
+                    if clip_r.clicked() {
+                        save_clip = true;
+                    }
+                }
+
+                if show_record_button {
+                    let rec_r = icons::media_overlay_circle_button(
+                        &mut tr_ui,
+                        btn_d,
+                        if is_recording_this_tile { RED } else { dark_circle },
+                        if is_recording_this_tile {
+                            "Parar gravacao (MP4)"
+                        } else {
+                            "Gravar midia (MP4)"
+                        },
+                        |p, c, col| {
+                            if is_recording_this_tile {
+                                icons::paint_stop_square(p, c, icon_sz, col)
+                            } else {
+                                icons::paint_record_dot(p, c, icon_sz, col)
+                            }
+                        },
+                        Color32::WHITE,
+                    );
+                    overlay_interacted |= rec_r.hovered() || rec_r.clicked();
+                    if rec_r.clicked() {
+                        toggle_record = true;
+                    }
+                }
+
+                let deaf_r = icons::media_overlay_circle_button(
+                    &mut tr_ui,
+                    btn_d,
+                    if deaf { RED } else { dark_circle },
+                    if deaf { "Ativar o som da sala" } else { "Desativar o som da sala" },
+                    |p, c, col| icons::paint_headphones(p, c, icon_sz, col, deaf),
+                    Color32::WHITE,
+                );
+                overlay_interacted |= deaf_r.hovered() || deaf_r.clicked();
+                if deaf_r.clicked() {
+                    toggle_deafen = true;
+                }
+
+                let mic_r = icons::media_overlay_circle_button(
+                    &mut tr_ui,
+                    btn_d,
+                    if !mic_on { RED } else { dark_circle },
+                    if mic_on { "Silenciar microfone" } else { "Ativar microfone" },
+                    |p, c, col| icons::paint_mic(p, c, icon_sz, col, !mic_on),
+                    Color32::WHITE,
+                );
+                overlay_interacted |= mic_r.hovered() || mic_r.clicked();
+                if mic_r.clicked() {
+                    toggle_mic = true;
+                }
+
+                if let Some(on) = annotate_button {
+                    let an_r = icons::media_overlay_circle_button(
+                        &mut tr_ui,
+                        btn_d,
+                        if on { EMERALD } else { Color32::from_black_alpha(128) },
+                        if on { "Parar de desenhar nesta tela" } else { "Desenhar nesta tela" },
+                        |p, c, col| crate::ui::svg_icon::paint(p, "md_gesture", crate::ui::svg_icon::MD_GESTURE, c, icon_sz + 1.0, col),
+                        Color32::WHITE,
+                    );
+                    overlay_interacted |= an_r.hovered() || an_r.clicked();
+                    if an_r.clicked() {
+                        toggle_annotate = true;
                     }
                 }
 
@@ -3265,6 +4270,33 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
 
     #[cfg(feature = "mod_ferramentas")]
     {
+        if toggle_annotate {
+            if let Some(ref mut rt) = app.room_tools {
+                crate::ui::room_tools_modal::toggle_annotating(rt, &rx_target);
+            }
+        }
+        if let Some((video_rect, content, slot, draw, painter)) = fs_annot.take() {
+            let self_uid = app.self_user_id.clone();
+            let cmds = app
+                .room_tools
+                .as_mut()
+                .map(|rt| {
+                    crate::ui::room_tools_modal::render_annotation_layer(
+                        rt,
+                        &painter,
+                        &rx_target,
+                        video_rect,
+                        content,
+                        slot,
+                        draw.as_ref(),
+                        self_uid.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
+            for cmd in cmds {
+                app.send_tool_json(cmd);
+            }
+        }
         if toggle_rx_picker {
             if let Some(ref mut rt) = app.room_tools {
                 if rx_picker_open {
@@ -3283,7 +4315,7 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
         }
     }
     #[cfg(not(feature = "mod_ferramentas"))]
-    let _ = (&mut toggle_rx_picker, &mut send_rx_emoji, &rx_target, reactions_tid, rx_picker_open);
+    let _ = (&mut toggle_rx_picker, &mut send_rx_emoji, &rx_target, reactions_tid, rx_picker_open, toggle_annotate, fs_annot);
 
     if stats_open && video_rect != Rect::NOTHING {
         let stats_anchor = Rect::from_min_max(
@@ -3311,6 +4343,26 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
     if toggle_stats {
         app.toggle_tile_stats(tile);
     }
+    if copy_obs {
+        app.copy_obs_source_url(tile, ctx);
+    }
+    if toggle_mic {
+        app.toggle_mic();
+    }
+    if toggle_deafen {
+        app.toggle_deafen();
+    }
+    #[cfg(feature = "mod_gravacao")]
+    {
+        if toggle_record {
+            handle_toggle_tile_record(app, tile);
+        }
+        if save_clip {
+            handle_save_tile_clip(app, tile);
+        }
+    }
+    #[cfg(not(feature = "mod_gravacao"))]
+    let _ = (toggle_record, save_clip);
     if let Some(ref vkey) = tile.volume_key {
         if toggle_mute {
             let next = !muted;
@@ -3936,5 +4988,92 @@ fn render_hands_queue_overlay(
     }
     for cmd in cmds {
         app.send_tool_json(cmd);
+    }
+}
+
+/// "Voce esta conectado nesta sala com outro dispositivo." (`state.deviceConflict` no WatchRoom):
+/// cartao `max-w-md rounded-2xl border-white/10 bg-zinc-950 p-8 text-center`, o notebook num circulo
+/// zinc-900, o texto, quantos dispositivos ficam e "Entrar mesmo assim" / "Cancelar".
+fn render_device_conflict(app: &mut GoLiveLiteApp, ctx: &egui::Context, devices: u32, max_devices: u32) {
+    const Z950: Color32 = Color32::from_rgb(22, 27, 34);
+    const Z900: Color32 = Color32::from_rgb(28, 34, 43);
+    const Z700: Color32 = Color32::from_rgb(58, 66, 78);
+    const Z500: Color32 = Color32::from_rgb(113, 113, 122);
+    const Z400: Color32 = Color32::from_rgb(161, 161, 170);
+    const Z300: Color32 = Color32::from_rgb(212, 212, 216);
+    const Z50: Color32 = Color32::from_rgb(250, 250, 250);
+    let mut join = false;
+    let mut cancel = false;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(BG_MAIN))
+        .show(ctx, |ui| {
+            let full = ui.max_rect();
+            let w = (full.width() - 32.0).min(448.0);
+            let body = if devices <= 1 {
+                "Entrar aqui não desconecta o outro — vocês dois ficam na sala.".to_string()
+            } else {
+                format!("Entrar aqui não desconecta os outros {devices} — todos ficam na sala.")
+            };
+            let text = format!("{body} Na lista e no chat, cada um aparece com um número para dar para diferenciar.");
+            let inner = w - 64.0;
+            let font_title = egui::FontId::new(20.0, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()));
+            let title = ui.fonts(|f| {
+                let mut job = egui::text::LayoutJob::simple("Você está conectado nesta sala com outro dispositivo.".into(), font_title.clone(), Z50, inner);
+                job.halign = Align::Center;
+                f.layout_job(job)
+            });
+            let para = ui.fonts(|f| {
+                let mut job = egui::text::LayoutJob::simple(text.clone(), egui::FontId::proportional(14.0), Z400, inner);
+                job.halign = Align::Center;
+                f.layout_job(job)
+            });
+            let h = 32.0 + 56.0 + 16.0 + title.size().y + 8.0 + para.size().y + 4.0 + 16.0 + 24.0 + 40.0 + 8.0 + 40.0 + 32.0;
+            let card = egui::Rect::from_center_size(full.center(), Vec2::new(w, h));
+            ui.painter().rect(card, Rounding::same(16.0), Z950, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
+            let cx = card.center().x;
+            let mut y = card.top() + 32.0;
+            // O notebook (`h-14 w-14 rounded-full bg-zinc-900 text-2xl`)
+            ui.painter().circle_filled(egui::pos2(cx, y + 28.0), 28.0, Z900);
+            let er = egui::Rect::from_center_size(egui::pos2(cx, y + 28.0), Vec2::splat(26.0));
+            crate::ui::native_emoji::paint_native_emoji(ui, er, "💻", Color32::WHITE, 24.0);
+            y += 56.0 + 16.0;
+            let th = title.size().y;
+            ui.painter().galley(egui::pos2(cx, y), title, Z50);
+            y += th + 8.0;
+            let ph = para.size().y;
+            ui.painter().galley(egui::pos2(cx, y), para, Z400);
+            y += ph + 4.0;
+            ui.painter().text(
+                egui::pos2(cx, y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{} de {} dispositivos.", devices + 1, max_devices),
+                egui::FontId::proportional(12.0),
+                Z500,
+            );
+            y += 16.0 + 24.0;
+            // "Entrar mesmo assim" (claro) e "Cancelar" (contorno), `rounded-lg py-2.5 text-sm font-medium`
+            let semibold = egui::FontId::new(14.0, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()));
+            let b1 = egui::Rect::from_min_size(egui::pos2(card.left() + 32.0, y), Vec2::new(inner, 40.0));
+            let r1 = ui.interact(b1, ui.id().with("dev_join"), Sense::click());
+            ui.painter().rect_filled(b1, Rounding::same(8.0), if r1.hovered() { Color32::from_rgb(228, 228, 231) } else { Z50 });
+            ui.painter().text(b1.center(), egui::Align2::CENTER_CENTER, "Entrar mesmo assim", semibold.clone(), Z950);
+            if r1.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                join = true;
+            }
+            let b2 = egui::Rect::from_min_size(egui::pos2(card.left() + 32.0, y + 48.0), Vec2::new(inner, 40.0));
+            let r2 = ui.interact(b2, ui.id().with("dev_cancel"), Sense::click());
+            ui.painter().rect(b2, Rounding::same(8.0), if r2.hovered() { Z900 } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, Z700));
+            ui.painter().text(b2.center(), egui::Align2::CENTER_CENTER, "Cancelar", semibold, Z300);
+            if r2.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                cancel = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                join = true;
+            }
+        });
+    if join {
+        app.confirm_device_join();
+    } else if cancel {
+        app.leave_room();
     }
 }

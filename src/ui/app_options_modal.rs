@@ -79,11 +79,11 @@ pub fn render_app_system_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         "Opcoes do App",
         "golive_app_system_modal",
         ctx,
-        Vec2::new(372.0, 240.0),
+        Vec2::new(424.0, 320.0),
     )
     .open(&mut open)
     .resizable(false)
-    .default_width(372.0)
+    .default_width(424.0)
     .frame(
         egui::Frame::window(&ctx.style())
             .fill(BG_SURFACE)
@@ -92,7 +92,7 @@ pub fn render_app_system_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             .inner_margin(egui::Margin::same(12.0)),
     )
     .show(ctx, |ui| {
-        ui.set_width(348.0);
+        ui.set_width(400.0);
         ui.spacing_mut().item_spacing.y = 8.0;
 
         render_segmented_tabs(
@@ -100,12 +100,14 @@ pub fn render_app_system_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             &mut app.app_system_tab,
             &[
                 (AppSystemTab::System, "Sistema e Bandeja"),
+                (AppSystemTab::Mods, "Modificacoes"),
                 (AppSystemTab::About, "Sobre / Updates"),
             ],
         );
 
         match app.app_system_tab {
             AppSystemTab::System => render_system_tab(app, ui, ctx),
+            AppSystemTab::Mods => render_mods_tab(app, ui, ctx),
             AppSystemTab::About => render_about_tab(app, ui),
         }
     });
@@ -753,9 +755,7 @@ fn render_about_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
                     .color(TEXT_SECONDARY),
             );
 
-            let has_any_mod_feature = cfg!(feature = "mod_ferramentas")
-                || cfg!(feature = "mod_permissoes_chamada")
-                || cfg!(feature = "mod_perfil");
+            let has_any_mod_feature = crate::net::updater::is_mods_build();
             let mods_summary = if !has_any_mod_feature {
                 "Nucleo puro Ultra-Leve (0 modificacoes no disco e na memoria)".to_string()
             } else if app.config.enabled_modifications.is_empty() {
@@ -803,6 +803,71 @@ fn render_about_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
                 );
             }
             _ => {}
+        }
+    });
+}
+
+fn render_mods_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    if app.mod_catalog.is_empty() && !app.mod_manager_loading {
+        app.refresh_modifications_catalog();
+    }
+
+    ui.label(
+        RichText::new("Modificacoes desmarcadas nao gastam RAM, CPU, rede nem botoes no app.")
+            .size(11.5)
+            .color(TEXT_SECONDARY),
+    );
+    if let Some(ref st) = app.mod_manager_status {
+        ui.label(RichText::new(st).size(11.5).color(EMERALD_BRIGHT));
+    }
+
+    let items = if app.mod_catalog.is_empty() {
+        crate::net::updater::builtin_mod_catalog_fallback()
+    } else {
+        app.mod_catalog.clone()
+    };
+
+    egui::ScrollArea::vertical()
+        .id_salt("app_mods_scroll")
+        .max_height(210.0)
+        .show(ui, |ui| {
+            for item in &items {
+                let mut checked = app.mod_selection_draft.contains(&item.id);
+                let title = if item.version.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{} (v{})", item.name, item.version)
+                };
+                if ui.checkbox(&mut checked, RichText::new(title).size(12.0).semibold()).changed() {
+                    if checked {
+                        app.mod_selection_draft.insert(item.id.clone());
+                    } else {
+                        app.mod_selection_draft.remove(&item.id);
+                    }
+                }
+                if !item.description.is_empty() {
+                    ui.label(RichText::new(format!("   {}", item.description)).size(10.5).color(TEXT_MUTED));
+                }
+            }
+        });
+
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                !app.mod_manager_loading,
+                egui::Button::new(RichText::new("Aplicar modificacoes").size(12.0).color(Color32::WHITE))
+                    .fill(EMERALD)
+                    .rounding(Rounding::same(8.0)),
+            )
+            .clicked()
+        {
+            app.apply_modifications_and_switch(ctx);
+        }
+        if ui.small_button("Atualizar catalogo").clicked() {
+            app.refresh_modifications_catalog();
+        }
+        if ui.small_button("Desmarcar tudo (Nucleo Puro)").clicked() {
+            app.mod_selection_draft.clear();
         }
     });
 }

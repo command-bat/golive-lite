@@ -21,10 +21,10 @@ use crate::net::doc_html::{
     DocBlockKind, DocDocument, DocFocus, DocRun, InlineStyle, DOC_NO_ITEM,
 };
 use crate::net::room_tools::{
-    can_open_kind, can_use_tool, cmd_add_stroke, cmd_clear_strokes, kind_plan_name, cmd_close_tool, cmd_code_language,
+    can_open_kind, can_use_tool, cmd_clear_strokes, kind_plan_name, cmd_close_tool, cmd_code_language,
     cmd_create_tool, cmd_image_stroke, cmd_move_stroke, cmd_reaction, cmd_remove_strokes,
     cmd_task_add_full, cmd_task_clear_done, cmd_task_edit, cmd_task_remove, cmd_task_set_rules,
-    cmd_task_toggle, encode_png_data_url, eval_calc_preview, eval_sheet_display,
+    cmd_task_toggle, cmd_tool_access, encode_png_data_url, eval_calc_preview, eval_sheet_display,
     parse_pasted_tsv_grid, press_calc_key, sheet_cell_key, sheet_cell_name, sheet_col_name,
     sheet_to_csv_semicolon, sheet_to_excel_xls, task_allows, wheel_angle_at, CalcEntry, SheetCell,
     TaskItem, TaskRules, ToolPayload, ToolStroke, WbDragMode, WbMoveDrag, WheelEntry, WheelResult,
@@ -37,14 +37,15 @@ use crate::ui::theme::{
 };
 use crate::ui::video_tile::paint_floating_reactions;
 
+/// `COLORS` do `PenToolbar` do site, na mesma ordem.
 const WB_COLORS: &[(&str, Color32)] = &[
-    ("#111827", Color32::from_rgb(22, 27, 34)),
     ("#ef4444", Color32::from_rgb(239, 68, 68)),
     ("#f59e0b", Color32::from_rgb(245, 158, 11)),
     ("#22c55e", Color32::from_rgb(34, 197, 94)),
     ("#3b82f6", Color32::from_rgb(59, 130, 246)),
     ("#a855f7", Color32::from_rgb(168, 85, 247)),
     ("#ec4899", Color32::from_rgb(236, 72, 153)),
+    ("#111827", Color32::from_rgb(17, 24, 39)),
     ("#ffffff", Color32::WHITE),
 ];
 
@@ -162,6 +163,10 @@ fn is_plan_error(message: &str) -> bool {
 // Cores do painel (classes do site no tema escuro da sala).
 const P_ZINC_100: Color32 = Color32::from_rgb(244, 244, 245);
 const P_ZINC_300: Color32 = Color32::from_rgb(212, 212, 216);
+const P_ZINC_200: Color32 = Color32::from_rgb(228, 228, 231);
+const P_ZINC_600: Color32 = Color32::from_rgb(82, 82, 91);
+const P_ZINC_700: Color32 = Color32::from_rgb(63, 63, 70);
+const P_ZINC_800: Color32 = Color32::from_rgb(39, 39, 42);
 const P_EMERALD_600: Color32 = Color32::from_rgb(5, 150, 105);
 const P_EMERALD_500: Color32 = Color32::from_rgb(16, 185, 129);
 const P_EMERALD_400: Color32 = Color32::from_rgb(52, 211, 153);
@@ -267,12 +272,28 @@ pub fn render_room_tools_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                     }) {
                                         st.panel_expanded = !st.panel_expanded;
                                     }
-                                    // Encerrar a ferramenta aberta (dono ou administrador).
-                                    if let Some((ref tid, _, _, ref owner)) = active {
+                                    // Encerrar / configurar ferramenta aberta (dono ou administrador).
+                                    if let Some((ref tid, _, ref ttitle, ref owner)) = active {
                                         if st.creating_kind.is_none() && can_close_tool(owner, is_mgr, self_uid.as_deref()) {
                                             if panel_icon_button(ui, "Desativar ferramenta", |p, c, col| icons::paint_trash(p, c, 17.0, col)) {
                                                 cmds.push(cmd_close_tool(tid));
                                                 st.active_tool_id = None;
+                                            }
+                                        }
+                                        if is_mgr && st.creating_kind.is_none() {
+                                            if let Some(t) = st.tools.iter().find(|x| x.id == *tid) {
+                                                let acc_now = t.access.clone();
+                                                let al_now: std::collections::HashSet<String> = t.allowed.iter().cloned().collect();
+                                                if ui.small_button("⚙").on_hover_text("Permissões e nome da ferramenta").clicked() {
+                                                    if st.settings_open_for.as_deref() == Some(tid.as_str()) {
+                                                        st.settings_open_for = None;
+                                                    } else {
+                                                        st.settings_open_for = Some(tid.clone());
+                                                        st.settings_title_draft = ttitle.clone();
+                                                        st.settings_access_draft = acc_now;
+                                                        st.settings_allowed_draft = al_now;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -372,7 +393,65 @@ pub fn render_room_tools_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         app.right_tab_room = false;
     }
     if open_pro {
-        crate::ui::external_link::request("https://golive.nemtudo.me/pro");
+        app.open_pro_page(ctx);
+    }
+    if let Some(ref sid) = app.room_tools.as_ref().and_then(|s| s.settings_open_for.clone()) {
+        let mut close_set = false;
+        let mut apply_set = false;
+        crate::ui::theme::centered_movable_window("Configurar ferramenta", "golive_tool_settings", ctx, Vec2::new(340.0, 290.0))
+            .open(&mut { true })
+            .resizable(false)
+            .show(ctx, |ui| {
+                if let Some(ref mut st) = app.room_tools {
+                    ui.label(RichText::new("Título").size(12.0).color(TEXT_SECONDARY));
+                    ui.add(egui::TextEdit::singleline(&mut st.settings_title_draft).desired_width(ui.available_width()));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Quem pode usar").size(12.0).color(TEXT_SECONDARY));
+                    for (val, lbl) in [
+                        ("everyone", "Todos na sala"),
+                        ("managers", "Somente gerentes"),
+                        ("selected", "Pessoas selecionadas"),
+                    ] {
+                        ui.radio_value(&mut st.settings_access_draft, val.to_string(), lbl);
+                    }
+                    if st.settings_access_draft == "selected" {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                            for (pid, pname) in &assignable {
+                                let mut has = st.settings_allowed_draft.contains(pid);
+                                if ui.checkbox(&mut has, pname).changed() {
+                                    if has {
+                                        st.settings_allowed_draft.insert(pid.clone());
+                                    } else {
+                                        st.settings_allowed_draft.remove(pid);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new("Aplicar").fill(EMERALD)).clicked() {
+                            apply_set = true;
+                        }
+                        if ui.button("Fechar").clicked() {
+                            close_set = true;
+                        }
+                    });
+                }
+            });
+        if apply_set {
+            if let Some(ref mut st) = app.room_tools {
+                let allowed: Vec<String> = st.settings_allowed_draft.iter().cloned().collect();
+                let cmd = cmd_tool_access(sid, &st.settings_title_draft, &st.settings_access_draft, &allowed);
+                st.settings_open_for = None;
+                app.send_tool_json(cmd);
+            }
+        } else if close_set {
+            if let Some(ref mut st) = app.room_tools {
+                st.settings_open_for = None;
+            }
+        }
     }
     if let Some(ft) = focus_tile {
         app.focused_tile_id = Some(ft);
@@ -459,11 +538,9 @@ fn render_tools_home(
                 icons::paint_lock(ui.painter(), pos2(r.right() - 18.0, r.center().y), 14.0, TEXT_MUTED);
             }
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st.hidden_for_me.remove(&tool.id);
                 if media {
                     *focus_tile = Some(format!("tool:{}", tool.id));
-                    st.panel_open = false;
-                } else if tool.kind == "tasks" {
-                    st.chat_tasks_open = true;
                     st.panel_open = false;
                 } else {
                     st.active_tool_id = Some(tool.id.clone());
@@ -541,10 +618,7 @@ fn render_tools_home(
                         st.create_title_draft = name.to_string();
                         st.server_error = None;
                     } else {
-                        // Como o site (abre os planos), mas sem trancar: um experimento pode
-                        // liberar a ferramenta, e o servidor e quem decide de verdade.
-                        st.creating_kind = Some(kind.to_string());
-                        st.create_title_draft = name.to_string();
+                        *open_pro = true;
                     }
                 }
             }
@@ -582,6 +656,338 @@ fn render_tools_home(
     }
 }
 
+// --- Desenho dos tracos (components/roomTools/strokes.ts do site) ----------------------
+
+/// Cor de um traco (`#rrggbb`, como o site manda).
+fn stroke_color(hex: &str) -> Color32 {
+    parse_hex_color32(hex)
+}
+
+/// `drawStroke` do site: os pontos sao 0..1 de `rect` e a largura e em "pixels de um quadro de
+/// 1000 de largura", para o mesmo traco ter a mesma grossura num celular e num monitor 4K.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_shapes(
+    ctx: &egui::Context,
+    out: &mut Vec<egui::Shape>,
+    rect: Rect,
+    shape: &str,
+    color: &str,
+    width: f32,
+    points: &[f32],
+    text: Option<&str>,
+    image: Option<egui::TextureId>,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let px = |i: usize| pos2(rect.left() + points[i] * rect.width(), rect.top() + points[i + 1] * rect.height());
+    let scale = rect.width() / 1000.0;
+    let w = (width * scale).max(1.0);
+    let col = stroke_color(color);
+    let last = points.len() - 2;
+    match shape {
+        "line" | "arrow" => {
+            let (a, b) = (px(0), px(last));
+            out.push(egui::Shape::line_segment([a, b], Stroke::new(w, col)));
+            // `lineCap = "round"`
+            out.push(egui::Shape::circle_filled(a, w / 2.0, col));
+            if shape == "arrow" {
+                let angle = (b.y - a.y).atan2(b.x - a.x);
+                let head = (w * 3.5).max(10.0);
+                let spread = std::f32::consts::PI / 7.0;
+                out.push(egui::Shape::convex_polygon(
+                    vec![
+                        b,
+                        pos2(b.x - head * (angle - spread).cos(), b.y - head * (angle - spread).sin()),
+                        pos2(b.x - head * (angle + spread).cos(), b.y - head * (angle + spread).sin()),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
+            } else {
+                out.push(egui::Shape::circle_filled(b, w / 2.0, col));
+            }
+        }
+        "rect" => {
+            out.push(egui::Shape::rect_stroke(Rect::from_two_pos(px(0), px(last)), Rounding::same(w / 2.0), Stroke::new(w, col)));
+        }
+        "ellipse" => {
+            let r = Rect::from_two_pos(px(0), px(last));
+            let n = 48;
+            let poly: Vec<egui::Pos2> = (0..n)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / n as f32;
+                    pos2(r.center().x + a.cos() * r.width() / 2.0, r.center().y + a.sin() * r.height() / 2.0)
+                })
+                .collect();
+            out.push(egui::Shape::closed_line(poly, Stroke::new(w, col)));
+        }
+        "image" => {
+            let r = Rect::from_two_pos(px(0), px(last));
+            match image {
+                Some(tid) => out.push(egui::Shape::image(tid, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE)),
+                // Ainda decodificando: onde ela vai ficar.
+                None => out.push(egui::Shape::rect_filled(r, Rounding::ZERO, Color32::from_rgb(113, 113, 122).gamma_multiply(0.15))),
+            }
+        }
+        "text" => {
+            let size = ((14.0 + width * 3.0) * scale).max(10.0);
+            let font = FontId::new(size, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()));
+            let origin = px(0);
+            ctx.fonts(|f| {
+                for (i, line) in text.unwrap_or("").split('\n').enumerate() {
+                    out.push(egui::Shape::text(
+                        f,
+                        pos2(origin.x, origin.y + i as f32 * size * 1.2),
+                        egui::Align2::LEFT_TOP,
+                        line,
+                        font.clone(),
+                        col,
+                    ));
+                }
+            });
+        }
+        // "pen" e "highlighter" (e o que vier de desconhecido, como o site)
+        _ => {
+            let highlighter = shape == "highlighter";
+            let (lw, c) = if highlighter { (w * 4.0, col.gamma_multiply(0.35)) } else { (w, col) };
+            if points.len() == 2 {
+                out.push(egui::Shape::circle_filled(px(0), lw / 2.0, c));
+                return;
+            }
+            let line: Vec<egui::Pos2> = (0..points.len() / 2).map(|i| px(i * 2)).collect();
+            if !highlighter {
+                // `lineCap = "round"` nas pontas.
+                out.push(egui::Shape::circle_filled(line[0], lw / 2.0, c));
+                out.push(egui::Shape::circle_filled(line[line.len() - 1], lw / 2.0, c));
+            }
+            out.push(egui::Shape::line(line, Stroke::new(lw, c)));
+        }
+    }
+}
+
+fn dist_to_segment(x: f32, y: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let len = dx * dx + dy * dy;
+    let t = if len == 0.0 { 0.0 } else { (((x - x1) * dx + (y - y1) * dy) / len).clamp(0.0, 1.0) };
+    ((x - (x1 + t * dx)).powi(2) + (y - (y1 + t * dy)).powi(2)).sqrt()
+}
+
+/// `hitsStroke` do site: se o ponto (0..1) esta no traco, com `tolerance` (tambem 0..1),
+/// medido num espaco em que uma unidade na horizontal vale uma na vertical.
+pub fn hits_stroke(s: &ToolStroke, x: f32, y: f32, tolerance: f32, aspect: f32) -> bool {
+    let p = &s.points;
+    if p.len() < 2 {
+        return false;
+    }
+    let sx = |v: f32| v * aspect;
+    let last = p.len() - 2;
+    let tol = tolerance + (s.width / 1000.0) * aspect;
+    match s.shape.as_str() {
+        "rect" => {
+            let (x1, y1, x2, y2) = (p[0], p[1], p[last], p[last + 1]);
+            [(x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1)]
+                .iter()
+                .any(|&(a, b, c, d)| dist_to_segment(sx(x), y, sx(a), b, sx(c), d) <= tol)
+        }
+        "ellipse" => {
+            let cx = (p[0] + p[last]) / 2.0;
+            let cy = (p[1] + p[last + 1]) / 2.0;
+            let rx = ((p[last] - p[0]).abs() / 2.0).max(1e-6);
+            let ry = ((p[last + 1] - p[1]).abs() / 2.0).max(1e-6);
+            let d = (((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2)).sqrt();
+            (d - 1.0).abs() * (rx * aspect).min(ry) <= tol
+        }
+        "text" => {
+            let text = s.text.as_deref().unwrap_or("");
+            let lines: Vec<&str> = text.split('\n').collect();
+            let size = (14.0 + s.width * 3.0) / 1000.0;
+            let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * size * 0.6;
+            let height = lines.len() as f32 * size * 1.2 * aspect;
+            x >= p[0] - tolerance && x <= p[0] + width + tolerance && y >= p[1] - tolerance && y <= p[1] + height + tolerance
+        }
+        "image" => {
+            let (x1, y1, x2, y2) = (p[0], p[1], p[last], p[last + 1]);
+            x >= x1.min(x2) && x <= x1.max(x2) && y >= y1.min(y2) && y <= y1.max(y2)
+        }
+        "line" | "arrow" => dist_to_segment(sx(x), y, sx(p[0]), p[1], sx(p[last]), p[last + 1]) <= tol,
+        _ => {
+            if p.len() == 2 {
+                return ((sx(x) - sx(p[0])).powi(2) + (y - p[1]).powi(2)).sqrt() <= tol;
+            }
+            (0..last).step_by(2).any(|i| dist_to_segment(sx(x), y, sx(p[i]), p[i + 1], sx(p[i + 2]), p[i + 3]) <= tol)
+        }
+    }
+}
+
+/// `thinPoints` do site: menos pontos num traco longo a mao livre.
+pub fn thin_points(points: &[f32]) -> Vec<f32> {
+    const MIN: f32 = 0.0015;
+    if points.len() <= 4 {
+        return points.to_vec();
+    }
+    let mut out = vec![points[0], points[1]];
+    let mut i = 2;
+    while i < points.len() - 2 {
+        let (lx, ly) = (out[out.len() - 2], out[out.len() - 1]);
+        if ((points[i] - lx).powi(2) + (points[i + 1] - ly).powi(2)).sqrt() >= MIN {
+            out.push(points[i]);
+            out.push(points[i + 1]);
+        }
+        i += 2;
+    }
+    out.push(points[points.len() - 2]);
+    out.push(points[points.len() - 1]);
+    out
+}
+
+// --- Caneta (PenToolbar do site) --------------------------------------------------------
+
+/// `TOOLS` do `PenToolbar`: forma, rotulo e icone.
+const PEN_TOOLS: &[(&str, &str)] = &[
+    ("pen", "Caneta"),
+    ("highlighter", "Marca-texto"),
+    ("line", "Linha"),
+    ("arrow", "Seta"),
+    ("rect", "Retângulo"),
+    ("ellipse", "Círculo"),
+    ("text", "Texto"),
+    ("eraser", "Borracha"),
+];
+
+fn paint_pen_tool_icon(p: &egui::Painter, tool: &str, c: egui::Pos2, col: Color32) {
+    use crate::ui::svg_icon as svg;
+    // `text-lg` = 18 px
+    match tool {
+        "pen" => svg::paint(p, "md_brush", svg::MD_BRUSH, c, 18.0, col),
+        "highlighter" => svg::paint(p, "md_highlight", svg::MD_HIGHLIGHT, c, 18.0, col),
+        "line" => svg::paint(p, "md_horizontal_rule", svg::MD_HORIZONTAL_RULE, c, 18.0, col),
+        "arrow" => svg::paint(p, "md_north_east", svg::MD_NORTH_EAST, c, 18.0, col),
+        "rect" => svg::paint(p, "md_crop_square", svg::MD_CROP_SQUARE, c, 18.0, col),
+        "ellipse" => svg::paint(p, "md_outline_circle", svg::MD_OUTLINE_CIRCLE, c, 18.0, col),
+        "text" => svg::paint(p, "md_text_fields", svg::MD_TEXT_FIELDS, c, 18.0, col),
+        _ => icons::paint_eraser(p, c, 16.0, col),
+    }
+}
+
+/// A forma da caneta que vale para as anotacoes ("Selecionar" so existe na lousa).
+fn annotate_pen_shape(st: &crate::net::room_tools::RoomToolsState) -> &str {
+    match st.pen_shape.as_str() {
+        "select" => "pen",
+        s => s,
+    }
+}
+
+/// Forma, cor e grossura (`PenToolbar` do site): a mesma escolha para a lousa e as anotacoes.
+pub fn render_pen_toolbar(ui: &mut egui::Ui, st: &mut crate::net::room_tools::RoomToolsState) {
+    ui.horizontal_wrapped(|ui| {
+        // `gap-1`
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let current = annotate_pen_shape(st).to_string();
+        for &(tool, label) in PEN_TOOLS {
+            // `h-8 w-8 rounded-md`; ativo `bg-emerald-600 text-white`, senao `text-zinc-300 hover:bg-zinc-800`
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let active = current == tool;
+            if active {
+                ui.painter().rect_filled(r, Rounding::same(6.0), P_EMERALD_600);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, Rounding::same(6.0), P_ZINC_800);
+            }
+            paint_pen_tool_icon(ui.painter(), tool, r.center(), if active { Color32::WHITE } else { P_ZINC_300 });
+            if resp.on_hover_text(label).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st.pen_shape = tool.to_string();
+            }
+        }
+        pen_separator(ui);
+        for &(hex, col) in WB_COLORS {
+            // `h-6 w-6 rounded-full border border-zinc-600`; escolhida `ring-2 ring-emerald-500 ring-offset-1`
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            let c = r.center();
+            ui.painter().circle_filled(c, 12.0, col);
+            ui.painter().circle_stroke(c, 11.5, Stroke::new(1.0_f32, P_ZINC_600));
+            if st.pen_color.eq_ignore_ascii_case(hex) {
+                ui.painter().circle_stroke(c, 14.0, Stroke::new(2.0_f32, P_EMERALD_500));
+            }
+            if resp.on_hover_text(hex).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st.pen_color = hex.to_string();
+                if st.pen_shape == "eraser" {
+                    st.pen_shape = "pen".to_string();
+                }
+            }
+        }
+        pen_separator(ui);
+        for &w in WB_WIDTHS {
+            // `h-8 w-8 rounded-md`, escolhida `bg-zinc-700`; bolinha `bg-zinc-200` de `w + 2` px
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let sel = (st.pen_width - w).abs() < 0.1;
+            if sel {
+                ui.painter().rect_filled(r, Rounding::same(6.0), P_ZINC_700);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, Rounding::same(6.0), P_ZINC_800);
+            }
+            ui.painter().circle_filled(r.center(), (w + 2.0) / 2.0, P_ZINC_200);
+            if resp.on_hover_text(format!("{}px", w as i32)).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st.pen_width = w;
+            }
+        }
+    });
+}
+
+/// `mx-1 h-6 w-px bg-zinc-700`
+fn pen_separator(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(9.0, 32.0), Sense::hover());
+    ui.painter().vline(r.center().x, Rect::from_center_size(r.center(), Vec2::new(1.0, 24.0)).y_range(), Stroke::new(1.0_f32, P_ZINC_700));
+}
+
+/// `smallButton` do site: `rounded-md px-2 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-800`,
+/// icone h-4, `disabled:opacity-40`.
+fn tool_small_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: Color32,
+    enabled: bool,
+    icon: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let font = FontId::proportional(12.0);
+    let g = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, color));
+    let size = Vec2::new(8.0 + 16.0 + 4.0 + g.size().x + 8.0, 24.0);
+    let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(r, Rounding::same(6.0), P_ZINC_800);
+    }
+    icon(ui.painter(), pos2(r.left() + 16.0, r.center().y), color.gamma_multiply(alpha));
+    ui.painter().galley(pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, color.gamma_multiply(alpha));
+    enabled && resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn paint_md(p: &egui::Painter, key: &'static str, paths: &[&str], c: egui::Pos2, col: Color32) {
+    crate::ui::svg_icon::paint(p, key, paths, c, 16.0, col);
+}
+
+/// Desfazer e limpar (os dois botoes que acompanham a caneta no painel e no "Anotar na tela").
+fn render_annotate_undo_clear(
+    ui: &mut egui::Ui,
+    tool_id: &str,
+    strokes: &[ToolStroke],
+    self_uid: Option<&str>,
+    is_mgr: bool,
+    cmds: &mut Vec<Value>,
+) {
+    use crate::ui::svg_icon as svg;
+    let last_mine = strokes.iter().rev().find(|s| Some(s.by.as_str()) == self_uid).map(|s| s.id.clone());
+    if tool_small_button(ui, "Desfazer", P_ZINC_300, last_mine.is_some(), |p, c, col| paint_md(p, "md_undo", svg::MD_UNDO, c, col)) {
+        if let Some(id) = last_mine {
+            cmds.push(cmd_remove_strokes(tool_id, &[id]));
+        }
+    }
+    // Como o site: "limpar" manda `all`, e o servidor so tira os da pessoa quando ela nao administra.
+    let clear_label = if is_mgr { "Limpar tudo" } else { "Limpar o que eu fiz" };
+    if tool_small_button(ui, clear_label, P_ZINC_300, true, |p, c, col| paint_md(p, "md_delete_sweep", svg::MD_DELETE_SWEEP, c, col)) {
+        cmds.push(cmd_clear_strokes(tool_id));
+    }
+}
+
 /// "Anotar na tela" no painel (`AnnotateView` do site): dica, caneta, desfazer, limpar, contagem.
 #[allow(clippy::too_many_arguments)]
 fn render_annotate_view(
@@ -594,168 +1000,379 @@ fn render_annotate_view(
     is_mgr: bool,
     cmds: &mut Vec<Value>,
 ) {
+    // `flex flex-col gap-3`
+    ui.spacing_mut().item_spacing.y = 12.0;
     ui.label(
         RichText::new("Com a ferramenta aberta você já desenha em todas as telas — todos veem no mesmo ponto. O lápis em cada mídia desliga o desenho nela, e o pincel fica no botão \"Anotar na tela\" embaixo.")
             .size(14.0)
             .color(TEXT_SECONDARY),
     );
-    ui.add_space(8.0);
     if can_use {
-        // Cores e espessura (PenToolbar do site)
+        render_pen_toolbar(ui, st);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (hex, col) in WB_COLORS.iter() {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                ui.painter().circle_filled(r.center(), 9.0, *col);
-                if st.pen_color.eq_ignore_ascii_case(hex) {
-                    ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.0_f32, P_EMERALD_500));
-                }
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    st.pen_color = (*hex).to_string();
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            for (w, label) in [(2.0_f32, "Fina"), (4.0, "Média"), (8.0, "Grossa")] {
-                let sel = (st.pen_width - w).abs() < 0.1;
-                if ui
-                    .add(egui::Button::new(RichText::new(label).size(12.5).color(if sel { Color32::WHITE } else { TEXT_SECONDARY }))
-                        .fill(if sel { P_EMERALD_600 } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(8.0)))
-                    .clicked()
-                {
-                    st.pen_width = w;
-                }
-            }
-        });
-        ui.add_space(6.0);
-        let mine: Vec<&ToolStroke> = strokes.iter().filter(|s| Some(s.by.as_str()) == self_uid).collect();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!mine.is_empty(), egui::Button::new(RichText::new("Desfazer").size(12.5)).rounding(Rounding::same(8.0)))
-                .clicked()
-            {
-                if let Some(last) = mine.last() {
-                    cmds.push(cmd_remove_strokes(tool_id, &[last.id.clone()]));
-                }
-            }
-            let clear_label = if is_mgr { "Limpar tudo" } else { "Limpar o que eu fiz" };
-            if ui.add(egui::Button::new(RichText::new(clear_label).size(12.5)).rounding(Rounding::same(8.0))).clicked() {
-                if is_mgr {
-                    cmds.push(cmd_clear_strokes(tool_id));
-                } else {
-                    let ids: Vec<String> = mine.iter().map(|s| s.id.clone()).collect();
-                    if !ids.is_empty() {
-                        cmds.push(cmd_remove_strokes(tool_id, &ids));
-                    }
-                }
-            }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            render_annotate_undo_clear(ui, tool_id, strokes, self_uid, is_mgr, cmds);
         });
     } else {
         ui.label(RichText::new("Somente visualização — um administrador decide quem pode usar.").size(12.0).color(TEXT_MUTED));
     }
-    ui.add_space(6.0);
     ui.label(RichText::new(format!("{} anotações nas telas", strokes.len())).size(12.0).color(TEXT_MUTED));
 }
 
-/// A camada de "Anotar na tela" sobre uma midia (`AnnotationLayer` do site). `content` e a
-/// area onde o video aparece (sem as faixas pretas): os pontos sao 0..1 dela, iguais para todos.
-/// Devolve o comando do traco terminado, quando houver.
-pub fn render_annotation_layer(
-    st: &mut crate::net::room_tools::RoomToolsState,
-    ui: &mut egui::Ui,
+/// O que uma midia mostra de "Anotar na tela": `(camada, lapis)`. A camada existe enquanto a
+/// ferramenta esta aberta; o lapis (`AnnotateButton`) so para quem pode usar, `Some(true)` quando
+/// o desenho esta ligado nela (o padrao, como no site).
+pub fn annotate_tile_state(
+    st: &crate::net::room_tools::RoomToolsState,
     media_key: &str,
-    content: Rect,
     self_uid: Option<&str>,
     is_mgr: bool,
-) -> Option<Value> {
-    let tool = st.tools.iter().find(|t| t.kind == "annotate")?.clone();
-    let ToolPayload::Annotate { strokes } = &tool.payload else { return None };
-    let can_draw = can_use_tool(&tool, self_uid, is_mgr) && !st.annotate_off.contains(media_key);
-    let to_screen = |x: f32, y: f32| pos2(content.left() + x * content.width(), content.top() + y * content.height());
-    let painter = ui.painter_at(content);
-    let paint = |pts: &[f32], color: &str, width: f32| {
-        if pts.len() < 4 {
-            return;
-        }
-        let line: Vec<egui::Pos2> = pts.chunks_exact(2).map(|c| to_screen(c[0], c[1])).collect();
-        // Largura em "pixels do quadro" (`BOARD_WIDTH` = 1000 no site), escalada para esta midia.
-        let w = (width * content.width() / 1000.0).max(1.2);
-        painter.add(egui::Shape::line(line, Stroke::new(w, parse_hex_color32(color))));
+) -> (bool, Option<bool>) {
+    let Some(tool) = st.tools.iter().find(|t| t.kind == "annotate") else {
+        return (false, None);
     };
-    for s in strokes.iter().filter(|s| s.target.as_deref() == Some(media_key)) {
-        paint(&s.points, &s.color, s.width);
+    let button = can_use_tool(tool, self_uid, is_mgr).then(|| !st.annotate_off.contains(media_key));
+    (true, button)
+}
+
+/// Liga/desliga o lapis numa midia (`setAnnotating` do site).
+pub fn toggle_annotating(st: &mut crate::net::room_tools::RoomToolsState, media_key: &str) {
+    if !st.annotate_off.remove(media_key) {
+        st.annotate_off.insert(media_key.to_string());
+        if st.annotate_drawing.as_ref().is_some_and(|(k, _)| k == media_key) {
+            st.annotate_drawing = None;
+        }
     }
-    if let Some(live) = st.wb_live_strokes.get(&tool.id) {
-        for s in live.values().filter(|s| s.target.as_deref() == Some(media_key)) {
-            paint(&s.points, &s.color, s.width);
+}
+
+/// A camada de "Anotar na tela" sobre uma midia (`AnnotationLayer` + `DrawingSurface` do site).
+/// `video_rect` e a caixa do video na tela (`absolute inset-0`) e `content` onde a imagem de fato
+/// aparece nela (`object-contain`): os pontos sao 0..1 de `content`, iguais para todos. Os tracos
+/// vao em `slot`, reservado pelo tile logo acima da imagem e abaixo dos botoes (z-15 do site), e
+/// `draw` e a area de desenho, registrada antes dos botoes para nao roubar os cliques deles.
+/// Devolve os comandos para o servidor.
+#[allow(clippy::too_many_arguments)]
+pub fn render_annotation_layer(
+    st: &mut crate::net::room_tools::RoomToolsState,
+    painter: &egui::Painter,
+    media_key: &str,
+    video_rect: Rect,
+    content: Rect,
+    slot: egui::layers::ShapeIdx,
+    draw: Option<&egui::Response>,
+    self_uid: Option<&str>,
+) -> Vec<Value> {
+    let mut cmds = Vec::new();
+    let ctx = painter.ctx().clone();
+    let Some(ti) = st.tools.iter().position(|t| t.kind == "annotate") else {
+        return cmds;
+    };
+    let tool_id = st.tools[ti].id.clone();
+    let cw = content.width().max(1.0);
+    let ch = content.height().max(1.0);
+    let to_norm = |p: egui::Pos2| [(p.x - content.left()) / cw, (p.y - content.top()) / ch];
+
+    if let Some(resp) = draw {
+        let shape = annotate_pen_shape(st).to_string();
+        if resp.hovered() {
+            ctx.set_cursor_icon(if shape == "text" { CursorIcon::Text } else { CursorIcon::Crosshair });
+        }
+        let freehand = shape == "pen" || shape == "highlighter";
+        match shape.as_str() {
+            "text" => {
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let n = to_norm(pos);
+                        st.annotate_text = Some(crate::net::room_tools::AnnotateTextDraft {
+                            media_key: media_key.to_string(),
+                            x: n[0],
+                            y: n[1],
+                            value: String::new(),
+                            focused_once: false,
+                        });
+                    }
+                }
+            }
+            "eraser" => {
+                if resp.is_pointer_button_down_on() || resp.clicked() {
+                    if let Some(pos) = ctx.pointer_latest_pos() {
+                        let n = to_norm(pos);
+                        let aspect = cw / ch;
+                        if let ToolPayload::Annotate { strokes } = &st.tools[ti].payload {
+                            let hit: Vec<String> = strokes
+                                .iter()
+                                .filter(|s| s.target.as_deref() == Some(media_key) && !st.annotate_erasing.contains(&s.id))
+                                .filter(|s| hits_stroke(s, n[0], n[1], 0.012, aspect))
+                                .map(|s| s.id.clone())
+                                .collect();
+                            st.annotate_erasing.extend(hit);
+                        }
+                    }
+                }
+                if (resp.drag_stopped() || resp.clicked()) && !st.annotate_erasing.is_empty() {
+                    let ids: Vec<String> = st.annotate_erasing.iter().cloned().collect();
+                    cmds.push(cmd_remove_strokes(&tool_id, &ids));
+                    // Escondidos ate a resposta do servidor tira-los de verdade.
+                    st.annotate_erasing_until = Some(Instant::now() + std::time::Duration::from_millis(1500));
+                }
+            }
+            _ => {
+                if resp.drag_started() {
+                    let start = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+                    if let Some(p0) = start {
+                        let n = to_norm(p0);
+                        st.annotate_drawing = Some((media_key.to_string(), vec![n[0], n[1]]));
+                    }
+                }
+                if resp.dragged() {
+                    if let (Some(pos), Some((key, mut pts))) = (resp.interact_pointer_pos(), st.annotate_drawing.take()) {
+                        if key == media_key {
+                            let n = to_norm(pos);
+                            if freehand {
+                                pts.push(n[0]);
+                                pts.push(n[1]);
+                            } else {
+                                pts.truncate(2);
+                                pts.push(n[0]);
+                                pts.push(n[1]);
+                            }
+                            let (color, width) = (st.pen_color.clone(), st.pen_width);
+                            if let Some(c) = st.live_stroke_cmd(&tool_id, &shape, &color, width, &pts, Some(media_key)) {
+                                cmds.push(c);
+                            }
+                        }
+                        st.annotate_drawing = Some((key, pts));
+                    }
+                }
+                if resp.drag_stopped() {
+                    if let Some((key, pts)) = st.annotate_drawing.take() {
+                        if key == media_key {
+                            let pts = if freehand { thin_points(&pts) } else { pts };
+                            // Uma forma precisa de dois cantos; um toque com a linha nao e nada.
+                            if !freehand && pts.len() < 4 {
+                                cmds.extend(st.cancel_live_cmd());
+                            } else {
+                                let (color, width) = (st.pen_color.clone(), st.pen_width);
+                                cmds.push(st.finish_stroke_cmd(&tool_id, &shape, &color, width, &pts, None, Some(media_key), self_uid));
+                            }
+                        }
+                    }
+                } else if resp.clicked() && freehand {
+                    // Um toque com a caneta e um ponto.
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let n = to_norm(pos);
+                        let (color, width) = (st.pen_color.clone(), st.pen_width);
+                        cmds.push(st.finish_stroke_cmd(&tool_id, &shape, &color, width, &n, None, Some(media_key), self_uid));
+                    }
+                }
+            }
         }
     }
 
-    // Lapis desta midia (AnnotateButton): liga/desliga o desenho so nela.
-    if can_use_tool(&tool, self_uid, is_mgr) {
-        let br = Rect::from_min_size(pos2(content.left() + 8.0, content.top() + 8.0), Vec2::splat(28.0));
-        let on = !st.annotate_off.contains(media_key);
-        let resp = ui.interact(br, ui.id().with(("annotate_toggle", media_key)), Sense::click());
-        painter.circle_filled(br.center(), 14.0, if on { P_EMERALD_600 } else { Color32::from_black_alpha(150) });
-        icons::paint_brush(&painter, br.center(), 15.0, Color32::WHITE);
-        if resp
-            .on_hover_text(if on { "Parar de desenhar nesta tela" } else { "Desenhar nesta tela" })
-            .clicked()
-        {
-            if on {
-                st.annotate_off.insert(media_key.to_string());
-            } else {
-                st.annotate_off.remove(media_key);
+    // O texto sendo digitado (a `textarea` do site): Enter grava, Shift+Enter quebra a linha,
+    // Esc desiste, e clicar fora grava.
+    if st.annotate_text.as_ref().is_some_and(|d| d.media_key == media_key) {
+        let size = ((14.0 + st.pen_width * 3.0) * content.width() / 1000.0).max(10.0);
+        let color = stroke_color(&st.pen_color);
+        let (mut commit, mut cancel) = (false, false);
+        if let Some(d) = st.annotate_text.as_mut() {
+            let pos = pos2(content.left() + d.x * content.width(), content.top() + d.y * content.height());
+            let edit_id = egui::Id::new(("annotate_text_edit", media_key));
+            egui::Area::new(egui::Id::new(("annotate_text", media_key)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(&ctx, |ui| {
+                    // `min-w-[8rem] rounded border border-dashed border-zinc-400 bg-white/80 px-1 font-semibold`
+                    egui::Frame::none()
+                        .fill(Color32::from_white_alpha(204))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(161, 161, 170)))
+                        .rounding(Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(4.0, 0.0))
+                        .show(ui, |ui| {
+                            let focused = ui.memory(|m| m.has_focus(edit_id));
+                            if focused {
+                                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                                    commit = true;
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    cancel = true;
+                                }
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut d.value)
+                                    .id(edit_id)
+                                    .desired_rows(1)
+                                    .desired_width(128.0_f32.max(content.width() * 0.25).min(content.width()))
+                                    .frame(false)
+                                    .text_color(color)
+                                    .font(FontId::new(size, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()))),
+                            );
+                            if !d.focused_once {
+                                resp.request_focus();
+                                d.focused_once = true;
+                            } else if resp.lost_focus() && !cancel {
+                                commit = true;
+                            }
+                        });
+                });
+            if d.value.chars().count() > 500 {
+                d.value = d.value.chars().take(500).collect();
+            }
+        }
+        if cancel {
+            st.annotate_text = None;
+        } else if commit {
+            if let Some(d) = st.annotate_text.take() {
+                let text = d.value.trim();
+                if !text.is_empty() {
+                    let (c, w) = (st.pen_color.clone(), st.pen_width);
+                    cmds.push(st.finish_stroke_cmd(&tool_id, "text", &c, w, &[d.x, d.y], Some(text), Some(media_key), self_uid));
+                }
             }
         }
     }
-    if !can_draw {
-        return None;
+
+    // Pintura: borda verde enquanto da para desenhar, os tracos da sala, os meus ainda sem
+    // resposta, os ao vivo dos outros e o que eu desenho agora.
+    let mut shapes: Vec<egui::Shape> = Vec::new();
+    if let ToolPayload::Annotate { strokes } = &st.tools[ti].payload {
+        for s in strokes.iter().filter(|s| s.target.as_deref() == Some(media_key) && !st.annotate_erasing.contains(&s.id)) {
+            stroke_shapes(&ctx, &mut shapes, content, &s.shape, &s.color, s.width, &s.points, s.text.as_deref(), None);
+        }
     }
-    // Borda verde enquanto da para desenhar (`ring-2 ring-emerald-500/70`)
-    painter.rect_stroke(content.shrink(1.0), Rounding::ZERO, Stroke::new(2.0_f32, P_EMERALD_500.gamma_multiply(0.7)));
-    let draw_rect = Rect::from_min_max(pos2(content.left(), content.top() + 40.0), content.max);
-    let resp = ui.interact(draw_rect, ui.id().with(("annotate_draw", media_key)), Sense::drag());
-    let mut out = None;
-    if resp.dragged() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let n = [((pos.x - content.left()) / content.width()).clamp(0.0, 1.0), ((pos.y - content.top()) / content.height()).clamp(0.0, 1.0)];
-            match st.annotate_drawing.as_mut() {
-                Some((key, pts)) if key == media_key => {
-                    pts.push(n[0]);
-                    pts.push(n[1]);
-                }
-                _ => st.annotate_drawing = Some((media_key.to_string(), vec![n[0], n[1]])),
-            }
+    for o in st.optimistic.iter().filter(|o| o.tool_id == tool_id && o.stroke.target.as_deref() == Some(media_key)) {
+        let s = &o.stroke;
+        stroke_shapes(&ctx, &mut shapes, content, &s.shape, &s.color, s.width, &s.points, s.text.as_deref(), None);
+    }
+    if let Some(live) = st.wb_live_strokes.get(&tool_id) {
+        for s in live.values().filter(|s| s.target.as_deref() == Some(media_key)) {
+            stroke_shapes(&ctx, &mut shapes, content, &s.shape, &s.color, s.width, &s.points, None, None);
         }
     }
     if let Some((key, pts)) = st.annotate_drawing.as_ref() {
         if key == media_key {
-            paint(pts, &st.pen_color.clone(), st.pen_width);
+            let shape = annotate_pen_shape(st);
+            stroke_shapes(&ctx, &mut shapes, content, shape, &st.pen_color, st.pen_width, pts, None, None);
         }
     }
-    if resp.drag_stopped() {
-        if let Some((key, pts)) = st.annotate_drawing.take() {
-            if key == media_key && pts.len() >= 4 {
-                let cid = st.next_stroke_client_id();
-                out = Some(crate::net::room_tools::cmd_add_stroke_on(
-                    &tool.id,
-                    "pen",
-                    &st.pen_color,
-                    st.pen_width,
-                    &pts,
-                    &cid,
-                    Some(media_key),
-                ));
-            }
-        }
+    if draw.is_some() {
+        // `ring-2 ring-inset ring-emerald-500/70`
+        shapes.push(egui::Shape::rect_stroke(video_rect.shrink(1.0), Rounding::same(8.0), Stroke::new(2.0_f32, P_EMERALD_500.gamma_multiply(0.7))));
     }
-    out
+    painter.with_clip_rect(video_rect).set(slot, egui::Shape::Vec(shapes));
+    cmds
 }
 
+/// O "Anotar na tela" embaixo da tela (`AnnotateDock` do site), enquanto a ferramenta esta aberta:
+/// o nome dela, que abre a caneta (forma, cor, grossura), e o desfazer, limpar e desligar.
+pub fn render_annotate_dock(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    if !app.has_modification(MOD_FERRAMENTAS) || app.current_room.is_none() {
+        return;
+    }
+    let is_mgr = app.is_room_manager();
+    let self_uid = app.self_user_id.clone();
+    let stage = app.stage_rect.unwrap_or_else(|| ctx.screen_rect());
+    let Some(st) = app.room_tools.as_mut() else {
+        return;
+    };
+    let Some(tool) = st.tools.iter().find(|t| t.kind == "annotate") else {
+        st.annotate_dock_open = false;
+        st.annotate_dock_confirm_off = false;
+        return;
+    };
+    if !can_use_tool(tool, self_uid.as_deref(), is_mgr) {
+        return;
+    }
+    let tool_id = tool.id.clone();
+    let strokes: Vec<ToolStroke> = match &tool.payload {
+        ToolPayload::Annotate { strokes } if st.annotate_dock_open => strokes.clone(),
+        _ => Vec::new(),
+    };
+    let mut cmds = Vec::new();
+
+    // `fixed bottom-4 left-1/2 -translate-x-1/2 flex-col items-center gap-2`
+    let area = egui::Area::new(egui::Id::new("golive_annotate_dock"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(pos2(stage.center().x, stage.bottom() - 16.0))
+        .show(ctx, |ui| {
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if st.annotate_dock_open {
+                    // `rounded-xl border-zinc-800 bg-zinc-900 p-2 shadow-2xl max-w-[calc(100vw-1.5rem)]`
+                    egui::Frame::none()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .shadow(egui::epaint::Shadow { offset: egui::vec2(0.0, 25.0), blur: 50.0, spread: -12.0, color: Color32::from_black_alpha(64) })
+                        .show(ui, |ui| {
+                            ui.set_max_width((ctx.screen_rect().width() - 24.0).min(640.0));
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            render_pen_toolbar(ui, st);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                render_annotate_undo_clear(ui, &tool_id, &strokes, self_uid.as_deref(), is_mgr, &mut cmds);
+                                if is_mgr {
+                                    if st.annotate_dock_confirm_off {
+                                        // `rounded-md bg-red-600 px-2 py-1 text-xs font-semibold text-white`
+                                        let g = ui.fonts(|f| f.layout_no_wrap("Sim, fechar".into(), FontId::new(12.0, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into())), Color32::WHITE));
+                                        let (r, resp) = ui.allocate_exact_size(g.size() + egui::vec2(16.0, 8.0), Sense::click());
+                                        ui.painter().rect_filled(r, Rounding::same(6.0), if resp.hovered() { Color32::from_rgb(185, 28, 28) } else { Color32::from_rgb(220, 38, 38) });
+                                        ui.painter().galley(r.min + egui::vec2(8.0, 4.0), g, Color32::WHITE);
+                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            st.annotate_dock_confirm_off = false;
+                                            st.annotate_dock_open = false;
+                                            cmds.push(cmd_close_tool(&tool_id));
+                                        }
+                                        if tool_small_button(ui, "Cancelar", P_ZINC_300, true, |_, _, _| {}) {
+                                            st.annotate_dock_confirm_off = false;
+                                        }
+                                    } else {
+                                        let red = Color32::from_rgb(248, 113, 113);
+                                        if tool_small_button(ui, "Desativar ferramenta", red, true, |p, c, col| {
+                                            paint_md(p, "md_power_settings_new", crate::ui::svg_icon::MD_POWER_SETTINGS_NEW, c, col)
+                                        }) {
+                                            st.annotate_dock_confirm_off = true;
+                                        }
+                                    }
+                                }
+                                // `flex-1` + `text-[11px] text-zinc-500`
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new("O lápis em cada mídia liga e desliga o desenho nela").size(11.0).color(TEXT_MUTED));
+                                });
+                            });
+                        });
+                }
+                // `rounded-full px-3 py-1.5 text-xs font-semibold shadow-lg`, verde (aberto: emerald-700)
+                let font = FontId::new(12.0, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()));
+                let g = ui.fonts(|f| f.layout_no_wrap("Anotar na tela".into(), font, Color32::WHITE));
+                let size = Vec2::new(12.0 + 16.0 + 6.0 + g.size().x + 12.0, 28.0);
+                let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                let open = st.annotate_dock_open;
+                let fill = if open || resp.hovered() { Color32::from_rgb(4, 120, 87) } else { P_EMERALD_600 };
+                ui.painter().add(egui::epaint::RectShape::filled(r, Rounding::same(14.0), fill));
+                crate::ui::svg_icon::paint(ui.painter(), "md_gesture", crate::ui::svg_icon::MD_GESTURE, pos2(r.left() + 20.0, r.center().y), 16.0, Color32::WHITE);
+                ui.painter().galley(pos2(r.left() + 34.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    st.annotate_dock_open = !st.annotate_dock_open;
+                    st.annotate_dock_confirm_off = false;
+                }
+            });
+        });
+    let box_rect = area.response.rect;
+    // Fecha ao tocar fora (o `pointerdown` no documento do site).
+    if st.annotate_dock_open
+        && ctx.input(|i| i.pointer.any_pressed())
+        && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !box_rect.contains(p))
+    {
+        st.annotate_dock_open = false;
+        st.annotate_dock_confirm_off = false;
+    }
+    for c in cmds {
+        app.send_tool_json(c);
+    }
+}
 
 fn render_preset_pill(
     ui: &mut egui::Ui,
@@ -825,19 +1442,55 @@ fn render_create_tool_form(
             egui::TextEdit::singleline(&mut st.poll_question_draft)
                 .desired_width(ui.available_width()),
         );
-        ui.checkbox(&mut st.poll_multi_draft, "Permitir multipla escolha");
-        ui.label(RichText::new("Opcoes").size(11.5).color(TEXT_SECONDARY));
+        ui.checkbox(&mut st.poll_multi_draft, "Permitir múltipla escolha");
+        ui.checkbox(&mut st.poll_anonymous_draft, "Voto anônimo");
+        ui.checkbox(&mut st.poll_announce_draft, "Anunciar resultado no chat");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Duração:").size(11.5).color(TEXT_SECONDARY));
+            for (d, lbl) in [
+                (None, "Sem limite"),
+                (Some(1), "1m"),
+                (Some(5), "5m"),
+                (Some(15), "15m"),
+                (Some(30), "30m"),
+                (Some(60), "60m"),
+            ] {
+                if ui.selectable_label(st.poll_duration_draft == d, lbl).clicked() {
+                    st.poll_duration_draft = d;
+                }
+            }
+        });
+        ui.label(RichText::new("Opções (até 10)").size(11.5).color(TEXT_SECONDARY));
         for i in 0..st.poll_options_draft.len() {
             ui.add(
                 egui::TextEdit::singleline(&mut st.poll_options_draft[i])
                     .desired_width(ui.available_width())
-                    .hint_text(format!("Opcao {}", i + 1)),
+                    .hint_text(format!("Opção {}", i + 1)),
             );
         }
-        if st.poll_options_draft.len() < 6 && ui.small_button("+ Opcao").clicked() {
+        if st.poll_options_draft.len() < 10 && ui.small_button("+ Opção").clicked() {
             st.poll_options_draft.push(String::new());
         }
+    } else if kind == "tasks" {
+        ui.label(RichText::new("Regras das Tarefas").size(12.0).color(TEXT_SECONDARY));
+        for (lbl, field) in [
+            ("Quem pode criar:", &mut st.create_task_rules.add),
+            ("Quem pode concluir:", &mut st.create_task_rules.complete),
+            ("Quem pode editar:", &mut st.create_task_rules.edit),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(lbl).size(11.5).color(TEXT_MUTED));
+                for (v, t) in [("everyone", "Todos"), ("managers", "Gerentes")] {
+                    if ui.selectable_label(field.as_str() == v, t).clicked() {
+                        *field = v.to_string();
+                    }
+                }
+            });
+        }
     } else if kind == "wheel" {
+        ui.checkbox(&mut st.create_wheel_remove_winner, "Remover vencedor após o giro");
+        ui.checkbox(&mut st.create_wheel_announce, "Anunciar resultado no chat");
+        ui.add_space(4.0);
         ui.label(
             RichText::new("Uma por linha. Da para mudar depois.")
                 .size(11.5)
@@ -965,13 +1618,15 @@ fn render_create_tool_form(
             if poll_opts.len() < 2 || st.poll_question_draft.trim().is_empty() {
                 return;
             }
+            let has_open_poll = st.tools.iter().any(|t| t.kind == "poll");
             opts["poll"] = json!({
                 "question": st.poll_question_draft.trim(),
                 "options": poll_opts,
                 "multi": st.poll_multi_draft,
-                "anonymous": false,
-                "announce": true,
-                "durationMinutes": Value::Null,
+                "anonymous": st.poll_anonymous_draft,
+                "announce": st.poll_announce_draft,
+                "durationMinutes": st.poll_duration_draft,
+                "replace": has_open_poll,
             });
             st.poll_question_draft.clear();
             st.poll_options_draft = vec![String::new(), String::new()];
@@ -979,9 +1634,9 @@ fn render_create_tool_form(
             st.panel_open = false;
         } else if kind == "tasks" {
             opts["rules"] = json!({
-                "add": "everyone",
-                "complete": "everyone",
-                "edit": "everyone",
+                "add": st.create_task_rules.add,
+                "complete": st.create_task_rules.complete,
+                "edit": st.create_task_rules.edit,
             });
             st.chat_tasks_open = true;
             st.creating_kind = None;
@@ -997,6 +1652,10 @@ fn render_create_tool_form(
             if !entries.is_empty() {
                 opts["entries"] = Value::Array(entries);
             }
+            opts["settings"] = json!({
+                "removeWinner": st.create_wheel_remove_winner,
+                "announce": st.create_wheel_announce,
+            });
         }
         cmds.push(cmd_create_tool(kind, opts));
     }
@@ -1215,16 +1874,59 @@ pub fn render_tool_media_tile(
             let dark_c = Color32::from_rgba_unmultiplied(30, 35, 46, 220);
 
             if can_close {
+                let confirming = st.confirm_close_for.as_deref() == Some(tool.id.as_str());
                 let xr = icons::media_overlay_circle_button(
                     ui,
                     btn_d,
-                    dark_c,
-                    "Fechar ferramenta para todos",
+                    if confirming { RED } else { dark_c },
+                    if confirming {
+                        "Clique novamente para confirmar fechamento"
+                    } else {
+                        "Fechar ferramenta para todos"
+                    },
                     |p, c, col| icons::paint_close_x(p, c, 11.5, col),
-                    Color32::from_rgb(248, 113, 113),
+                    if confirming { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
                 );
                 if xr.clicked() {
-                    close_tool = true;
+                    if confirming {
+                        st.confirm_close_for = None;
+                        close_tool = true;
+                    } else {
+                        st.confirm_close_for = Some(tool.id.clone());
+                    }
+                }
+            } else {
+                let hr = icons::media_overlay_circle_button(
+                    ui,
+                    btn_d,
+                    dark_c,
+                    "Ocultar para mim",
+                    |p, c, col| icons::paint_eye(p, c, 12.0, col, false),
+                    Color32::WHITE,
+                );
+                if hr.clicked() {
+                    st.hidden_for_me.insert(tool.id.clone());
+                }
+            }
+
+            if is_mgr {
+                let sr = icons::media_overlay_circle_button(
+                    ui,
+                    btn_d,
+                    if st.settings_open_for.as_deref() == Some(tool.id.as_str()) { EMERALD } else { dark_c },
+                    "Configurar ferramenta",
+                    |p, c, col| icons::paint_gear(p, c, 12.0, col),
+                    Color32::WHITE,
+                );
+                if sr.clicked() {
+                    if st.settings_open_for.as_deref() == Some(tool.id.as_str()) {
+                        st.settings_open_for = None;
+                    } else {
+                        st.settings_open_for = Some(tool.id.clone());
+                        st.settings_title_draft = tool.title.clone();
+                        st.settings_access_draft = tool.access.clone();
+                        st.settings_allowed_draft = tool.allowed.iter().cloned().collect();
+                    }
                 }
             }
 
@@ -1811,6 +2513,8 @@ fn render_whiteboard_view(
         ]
     };
 
+    let wb_ctx = ui.ctx().clone();
+    // `drawStroke` do site (o mesmo das anotacoes), com as imagens coladas ja decodificadas.
     let draw_shape = |p: &egui::Painter,
                       stroke_id: Option<&str>,
                       shape: &str,
@@ -1818,104 +2522,12 @@ fn render_whiteboard_view(
                       width: f32,
                       pts: &[f32],
                       text_opt: Option<&str>| {
-        if shape == "image" && pts.len() >= 4 {
-            let p0 = to_screen(pts[0], pts[1]);
-            let p1 = to_screen(pts[2], pts[3]);
-            let r = Rect::from_two_pos(p0, p1);
-            if let Some(tid) = stroke_id.and_then(|sid| decoded_imgs.get(sid).copied()) {
-                p.image(
-                    tid,
-                    r,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                p.rect(
-                    r,
-                    Rounding::same(3.0),
-                    Color32::from_rgb(241, 245, 249),
-                    Stroke::new(1.0_f32, Color32::from_rgb(148, 163, 184)),
-                );
-                p.text(
-                    r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Imagem",
-                    FontId::proportional(11.0),
-                    Color32::from_rgb(100, 116, 139),
-                );
-            }
-            return;
-        }
-
-        let mut c = parse_hex_color32(col_hex);
-        let mut sw = width * scale;
-        if shape == "highlighter" {
-            c = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 100);
-            sw = (width * 2.5 * scale).max(6.0 * scale);
-        }
-        let st_stroke = Stroke::new(sw.max(1.0), c);
-        match shape {
-            "line" | "arrow" if pts.len() >= 4 => {
-                let p0 = to_screen(pts[0], pts[1]);
-                let p1 = to_screen(pts[pts.len() - 2], pts[pts.len() - 1]);
-                p.line_segment([p0, p1], st_stroke);
-                if shape == "arrow" && p1.distance(p0) > 1.0 {
-                    // Ponta triangular preenchida exata igual `strokes.ts:116-125` (`angle +- PI/7`, `head = max(10, sw*3.5)`)
-                    let angle = (p1.y - p0.y).atan2(p1.x - p0.x);
-                    let head = (sw * 3.5).max(10.0 * scale);
-                    let spread = std::f32::consts::PI / 7.0;
-                    let a1 = angle - spread;
-                    let a2 = angle + spread;
-                    p.add(egui::Shape::convex_polygon(
-                        vec![
-                            p1,
-                            pos2(p1.x - head * a1.cos(), p1.y - head * a1.sin()),
-                            pos2(p1.x - head * a2.cos(), p1.y - head * a2.sin()),
-                        ],
-                        c,
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            "rect" if pts.len() >= 4 => {
-                let p0 = to_screen(pts[0], pts[1]);
-                let p1 = to_screen(pts[pts.len() - 2], pts[pts.len() - 1]);
-                p.rect_stroke(Rect::from_two_pos(p0, p1), Rounding::same(2.0), st_stroke);
-            }
-            "ellipse" if pts.len() >= 4 => {
-                let p0 = to_screen(pts[0], pts[1]);
-                let p1 = to_screen(pts[pts.len() - 2], pts[pts.len() - 1]);
-                let r = Rect::from_two_pos(p0, p1);
-                let mut poly = Vec::with_capacity(32);
-                for i in 0..32 {
-                    let a = (i as f32) * std::f32::consts::TAU / 32.0;
-                    poly.push(pos2(
-                        r.center().x + a.cos() * (r.width() * 0.5),
-                        r.center().y + a.sin() * (r.height() * 0.5),
-                    ));
-                }
-                p.add(egui::Shape::closed_line(poly, st_stroke));
-            }
-            "text" if pts.len() >= 2 => {
-                let p0 = to_screen(pts[0], pts[1]);
-                if let Some(txt) = text_opt {
-                    p.text(
-                        p0,
-                        egui::Align2::LEFT_CENTER,
-                        txt,
-                        FontId::proportional((sw * 3.8).clamp(11.0, 28.0)),
-                        c,
-                    );
-                }
-            }
-            _ if pts.len() >= 4 => {
-                let screen_pts: Vec<egui::Pos2> =
-                    pts.chunks_exact(2).map(|ch| to_screen(ch[0], ch[1])).collect();
-                p.add(egui::Shape::line(screen_pts, st_stroke));
-            }
-            _ => {}
-        }
+        let img = stroke_id.and_then(|sid| decoded_imgs.get(sid).copied());
+        let mut out = Vec::new();
+        stroke_shapes(&wb_ctx, &mut out, board_rect, shape, col_hex, width, pts, text_opt, img);
+        p.extend(out);
     };
+    let _ = (scale, to_screen);
 
     // Aplica preview ao vivo durante arrasto de mover/redimensionar
     let active_drag_id = st
@@ -1948,6 +2560,11 @@ fn render_whiteboard_view(
                 ls.text.as_deref(),
             );
         }
+    }
+
+    for o in st.optimistic.iter().filter(|o| o.tool_id == tool_id) {
+        let s = &o.stroke;
+        draw_shape(&painter, None, &s.shape, &s.color, s.width, &s.points, s.text.as_deref());
     }
 
     if !st.active_draw_points.is_empty() {
@@ -2184,19 +2801,25 @@ fn render_whiteboard_view(
                     st.active_draw_points.push(n[0]);
                     st.active_draw_points.push(n[1]);
                 }
+                // A sala ve o traco enquanto ele cresce (`drawLive`).
+                let pts = std::mem::take(&mut st.active_draw_points);
+                let (shape, color, width) = (st.pen_shape.clone(), st.pen_color.clone(), st.pen_width);
+                if let Some(c) = st.live_stroke_cmd(tool_id, &shape, &color, width, &pts, None) {
+                    cmds.push(c);
+                }
+                st.active_draw_points = pts;
             }
         }
-        if resp.drag_stopped() && st.active_draw_points.len() >= 4 {
+        if resp.drag_stopped() {
             let pts = std::mem::take(&mut st.active_draw_points);
-            let cid = st.next_stroke_client_id();
-            cmds.push(cmd_add_stroke(
-                tool_id,
-                &st.pen_shape,
-                &st.pen_color,
-                st.pen_width,
-                &pts,
-                &cid,
-            ));
+            let freehand = st.pen_shape == "pen" || st.pen_shape == "highlighter";
+            let pts = if freehand { thin_points(&pts) } else { pts };
+            let (shape, color, width) = (st.pen_shape.clone(), st.pen_color.clone(), st.pen_width);
+            if pts.len() >= 4 {
+                cmds.push(st.finish_stroke_cmd(tool_id, &shape, &color, width, &pts, None, None, self_uid));
+            } else {
+                cmds.extend(st.cancel_live_cmd());
+            }
         }
     }
 }
@@ -6365,5 +6988,65 @@ mod doc_align_tests {
             let free = 160.0 - row.rect.width();
             assert!((row.rect.min.x - (free / 2.0).floor()).abs() < 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod annotate_tests {
+    use super::*;
+
+    fn stroke(shape: &str, points: Vec<f32>) -> ToolStroke {
+        ToolStroke {
+            id: "s1".into(),
+            by: "u1".into(),
+            shape: shape.into(),
+            color: "#ef4444".into(),
+            width: 4.0,
+            points,
+            text: None,
+            src: None,
+            target: Some("screen:p1".into()),
+        }
+    }
+
+    #[test]
+    fn eraser_hits_like_the_site() {
+        let line = stroke("pen", vec![0.1, 0.1, 0.5, 0.1, 0.9, 0.1]);
+        assert!(hits_stroke(&line, 0.3, 0.105, 0.012, 16.0 / 9.0));
+        assert!(!hits_stroke(&line, 0.3, 0.3, 0.012, 16.0 / 9.0));
+        let rect = stroke("rect", vec![0.2, 0.2, 0.6, 0.6]);
+        assert!(hits_stroke(&rect, 0.2, 0.4, 0.012, 1.0));
+        assert!(!hits_stroke(&rect, 0.4, 0.4, 0.012, 1.0), "o meio do retangulo nao e o traco");
+        let ellipse = stroke("ellipse", vec![0.2, 0.2, 0.6, 0.6]);
+        assert!(hits_stroke(&ellipse, 0.6, 0.4, 0.012, 1.0));
+        assert!(!hits_stroke(&ellipse, 0.4, 0.4, 0.012, 1.0));
+    }
+
+    #[test]
+    fn thin_points_keeps_the_ends_and_drops_close_ones() {
+        let pts = vec![0.0, 0.0, 0.0001, 0.0, 0.0002, 0.0, 0.5, 0.5, 0.5001, 0.5];
+        let out = thin_points(&pts);
+        assert_eq!(&out[..2], &[0.0, 0.0]);
+        assert_eq!(&out[out.len() - 2..], &[0.5001, 0.5]);
+        assert_eq!(out.len(), 6);
+        assert_eq!(thin_points(&[0.1, 0.2]), vec![0.1, 0.2]);
+    }
+
+    #[test]
+    fn annotate_button_follows_access_and_lifted_pen() {
+        let mut st = crate::net::room_tools::RoomToolsState::new();
+        assert_eq!(annotate_tile_state(&st, "screen:p1", Some("u1"), false), (false, None));
+        let tool = crate::net::room_tools::RoomTool::from_json(&json!({
+            "id": "t1", "kind": "annotate", "title": "Anotar na tela", "access": "everyone",
+            "allowed": [], "createdById": "u2", "createdByName": "Ana", "strokes": []
+        }))
+        .expect("tool");
+        st.tools.push(tool);
+        assert_eq!(annotate_tile_state(&st, "screen:p1", Some("u1"), false), (true, Some(true)));
+        toggle_annotating(&mut st, "screen:p1");
+        assert_eq!(annotate_tile_state(&st, "screen:p1", Some("u1"), false), (true, Some(false)));
+        assert_eq!(annotate_tile_state(&st, "camera:p1", Some("u1"), false), (true, Some(true)));
+        toggle_annotating(&mut st, "screen:p1");
+        assert_eq!(annotate_tile_state(&st, "screen:p1", Some("u1"), false), (true, Some(true)));
     }
 }

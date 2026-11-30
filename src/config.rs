@@ -9,15 +9,54 @@ pub const APP_DISPLAY_NAME: &str = "Go Live - Lite";
 pub const INTERNAL_APP_DIR_NAME: &str = "Go Live Lite - Desktop";
 const LEGACY_APP_DIR_NAME: &str = "GoLiveLite";
 
+/// User-Agent de desktop Windows enviado ao WebSocket e as rotas HTTP (necessario para
+/// salas protegidas `canJoinProtectedRoom` e abertura de midia `view-once`).
+pub fn desktop_user_agent() -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GoLiveLite/{} Electron/33.0.0",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 pub const MOD_FERRAMENTAS: &str = "ferramentas";
 pub const MOD_PERMISSOES_CHAMADA: &str = "permissoes_chamada";
 pub const MOD_PERFIL: &str = "perfil";
 pub const MOD_AMIGOS: &str = "amigos";
+pub const MOD_MENSAGENS: &str = "mensagens";
+pub const MOD_GRUPOS: &str = "grupos";
+pub const MOD_TEMAS: &str = "temas";
+pub const MOD_LOJA: &str = "loja";
+pub const MOD_PAGINAS_GOLIVE: &str = "paginas_golive";
+pub const MOD_GRAVACAO: &str = "gravacao";
+pub const MOD_MIDIA_SALA: &str = "midia_sala";
+pub const MOD_CONTROLE_REMOTO: &str = "controle_remoto";
+pub const MOD_CHAT_AVANCADO: &str = "chat_avancado";
+
+pub const ALL_BUILTIN_MODS: &[(&str, &str, &str)] = &[
+    (MOD_FERRAMENTAS, "Ferramentas", "Ferramentas colaborativas na sala (lousa, enquete, roleta, notas, codigo, tarefas, calculadora, docs e planilhas)"),
+    (MOD_PERMISSOES_CHAMADA, "Permissoes de chamada", "Gerenciamento e permissoes da sala (admins, cargos, banimentos, silenciar, limite e pino no mapa)"),
+    (MOD_PERFIL, "Perfil", "Perfis completos, banners, selos, comentarios, links, estatisticas e pontos"),
+    (MOD_AMIGOS, "Amigos", "Lista de amigos, pedidos de amizade, busca por usuario, bloqueios e quem esta online"),
+    (MOD_MENSAGENS, "Mensagens diretas", "Mensagens diretas em tempo real, reacoes, pins, digitando/visto e ligacoes 1:1"),
+    (MOD_GRUPOS, "Grupos", "Grupos estilo Discord: barra lateral, canais de texto e voz, cargos, convites, auras e diretorio"),
+    (MOD_TEMAS, "Temas", "Oficina de temas, temas personalizados na sala, editor de paleta ao vivo e curtidas"),
+    (MOD_LOJA, "Loja de cosmeticos", "Loja de pontos e cosmeticos, emblemas e planos Go Live Pro / Pix nativo"),
+    (MOD_PAGINAS_GOLIVE, "Paginas do Go Live", "Salas publicas, Mapa mundial interativo, Chamados e Diretorio de Bots sem sair da chamada"),
+    (MOD_GRAVACAO, "Gravacao e clipes", "Gravacao local ultra-leve de transmissoes e chamadas, clipes instantaneos e aviso na sala"),
+    (MOD_MIDIA_SALA, "Musica e videos na sala", "Barra de musica sincronizada da sala com fila e fontes de video (YouTube, Twitch e Kick)"),
+    (MOD_CONTROLE_REMOTO, "Controle remoto e transcricao", "Controle remoto P2P sobre telas compartilhadas e transcricao ao vivo da chamada"),
+    (MOD_CHAT_AVANCADO, "Chat avancado", "Envio de GIFs, emojis personalizados, anexos/imagens com visualizacao unica e busca no historico do chat"),
+];
 
 pub const PRODUCTION_SIGNALING_URL: &str = "wss://apigolive.nemtudo.me/ws";
 
 /// Resolve a URL do servidor de sinalizacao definida pelo programa (equivalente ao ELECTRON GOLIVE_APP_URL).
 pub fn signaling_ws_url() -> String {
+    // So em build de desenvolvimento: no release, apontar o app para outro servidor deixaria
+    // um servidor falso responder que a conta e Pro (e liberar 4K / 240 fps sem pagar).
+    if !cfg!(debug_assertions) {
+        return PRODUCTION_SIGNALING_URL.to_string();
+    }
     std::env::var("GOLIVE_SIGNALING_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -72,6 +111,12 @@ pub struct AppConfig {
     pub enabled_modifications: Vec<String>,
     pub hidden_announcement_ids: Vec<String>,
     pub persistent_announcement: Option<crate::net::protocol::Announcement>,
+    #[serde(default)]
+    pub room_theme_opt_out: bool,
+    #[serde(default)]
+    pub worn_theme_id: Option<String>,
+    #[serde(default)]
+    pub clips_buffer_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -114,6 +159,9 @@ impl Default for AppConfig {
             enabled_modifications: Vec::new(),
             hidden_announcement_ids: Vec::new(),
             persistent_announcement: None,
+            room_theme_opt_out: false,
+            worn_theme_id: None,
+            clips_buffer_enabled: false,
         }
     }
 }

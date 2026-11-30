@@ -30,9 +30,19 @@ jobs:
         shell: pwsh
         run: |
           $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          $vi = [regex]::Match((Get-Content installer/Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           if ("v$v" -ne "${{ github.ref_name }}") {
             throw "A tag ${{ github.ref_name }} nao bate com a versao do Cargo.toml (v$v). Mude a versao no Cargo.toml e no installer/Cargo.toml."
           }
+          if ($v -ne $vi) {
+            throw "Cargo.toml ($v) e installer/Cargo.toml ($vi) estao com versoes diferentes."
+          }
+
+      - name: Rodar testes e checar core + mods
+        shell: pwsh
+        run: |
+          cargo check --bin golive-lite --no-default-features
+          cargo test --workspace --all-features
 
       - name: Compilar app, modificacoes e instalador
         shell: powershell

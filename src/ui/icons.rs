@@ -21,6 +21,184 @@ pub fn paint_circular_avatar(
     }
 }
 
+pub fn parse_avatar_fragments(raw_url: Option<&str>) -> (bool, Option<String>) {
+    let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, None);
+    };
+    let Some((_, frag)) = raw.split_once('#') else {
+        return (false, None);
+    };
+    let mut is_square = false;
+    let mut deco: Option<String> = None;
+    for part in frag.split('&') {
+        if part.eq_ignore_ascii_case("shape=square") {
+            is_square = true;
+        } else if let Some(v) = part.strip_prefix("deco=") {
+            if !v.trim().is_empty() {
+                deco = Some(url_percent_decode(v.trim()));
+            }
+        }
+    }
+    (is_square, deco)
+}
+
+fn url_percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn paint_avatar_shaped_and_decorated(
+    p: &Painter,
+    rect: Rect,
+    tex_id: egui::TextureId,
+    is_square: bool,
+    deco_tex: Option<egui::TextureId>,
+    border: Stroke,
+) {
+    if is_square {
+        let rounding = Rounding::same(rect.width().min(rect.height()) * 0.18);
+        let mut shape = egui::epaint::RectShape::filled(rect, rounding, Color32::WHITE);
+        shape.fill_texture_id = tex_id;
+        shape.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.add(shape);
+        if border.width > 0.0 && border.color != Color32::TRANSPARENT {
+            p.rect_stroke(rect, rounding, border);
+        }
+    } else {
+        paint_circular_avatar(p, rect, tex_id, border);
+    }
+    if let Some(dt) = deco_tex {
+        if rect.width() >= 20.0 {
+            let deco_rect = Rect::from_center_size(rect.center(), rect.size() * 1.24);
+            p.image(
+                dt,
+                deco_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+pub fn extract_css_colors_ui(raw: &str) -> Vec<Color32> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let s = i + 1;
+            let mut e = s;
+            while e < bytes.len() && bytes[e].is_ascii_hexdigit() && (e - s) < 8 {
+                e += 1;
+            }
+            let hex = &raw[s..e];
+            if hex.len() >= 6 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&hex[0..2], 16),
+                    u8::from_str_radix(&hex[2..4], 16),
+                    u8::from_str_radix(&hex[4..6], 16),
+                ) {
+                    out.push(Color32::from_rgb(r, g, b));
+                }
+            } else if hex.len() == 3 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&hex[0..1], 16),
+                    u8::from_str_radix(&hex[1..2], 16),
+                    u8::from_str_radix(&hex[2..3], 16),
+                ) {
+                    out.push(Color32::from_rgb(r * 17, g * 17, b * 17));
+                }
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn styled_name_layout_job(
+    text: &str,
+    font: egui::FontId,
+    raw_style: Option<&str>,
+    fallback: Color32,
+) -> (egui::text::LayoutJob, Option<Color32>) {
+    let mut job = egui::text::LayoutJob::default();
+    let Some(style) = raw_style.map(str::trim).filter(|s| !s.is_empty()) else {
+        job.append(text, 0.0, egui::TextFormat::simple(font, fallback));
+        return (job, None);
+    };
+    let cols = extract_css_colors_ui(style);
+    if cols.is_empty() {
+        job.append(text, 0.0, egui::TextFormat::simple(font, fallback));
+        return (job, None);
+    }
+    let low = style.to_ascii_lowercase();
+    if low.starts_with("glow:") {
+        job.append(text, 0.0, egui::TextFormat::simple(font, cols[0]));
+        return (job, Some(cols[0]));
+    }
+    if (low.contains("gradient") || low.starts_with("shimmer:")) && cols.len() >= 2 && text.chars().count() > 1 {
+        let chars: Vec<char> = text.chars().collect();
+        let last_idx = (chars.len() - 1).max(1) as f32;
+        for (idx, ch) in chars.iter().enumerate() {
+            let t = idx as f32 / last_idx;
+            let seg = t * (cols.len() - 1) as f32;
+            let i0 = (seg.floor() as usize).min(cols.len() - 2);
+            let k = (seg - i0 as f32).clamp(0.0, 1.0);
+            let a = cols[i0];
+            let b = cols[i0 + 1];
+            let c = Color32::from_rgb(
+                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * k).round() as u8,
+                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k).round() as u8,
+                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k).round() as u8,
+            );
+            let mut s = [0u8; 4];
+            job.append(ch.encode_utf8(&mut s), 0.0, egui::TextFormat::simple(font.clone(), c));
+        }
+        return (job, low.starts_with("shimmer:").then_some(cols[0]));
+    }
+    job.append(text, 0.0, egui::TextFormat::simple(font, cols[0]));
+    (job, None)
+}
+
+pub fn paint_styled_name(
+    ui: &egui::Ui,
+    pos: Pos2,
+    text: &str,
+    font: egui::FontId,
+    raw_style: Option<&str>,
+    fallback: Color32,
+) -> Vec2 {
+    let (job, glow) = styled_name_layout_job(text, font.clone(), raw_style, fallback);
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let sz = galley.size();
+    if let Some(gc) = glow {
+        let g_col = Color32::from_rgba_unmultiplied(gc.r(), gc.g(), gc.b(), 72);
+        let shadow = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, g_col));
+        ui.painter().galley(pos + vec2(0.0, 1.0), shadow, g_col);
+    }
+    ui.painter().galley(pos, galley, fallback);
+    sz
+}
+
 pub fn paint_hand_raise(p: &Painter, c: Pos2, sz: f32, col: Color32) {
     // Palma + 4 dedos erguidos + polegar inspirado em MdBackHand
     let s = sz * 0.46;
@@ -1475,4 +1653,80 @@ pub fn paint_dice(p: &Painter, c: Pos2, sz: f32, col: Color32) {
     p.circle_filled(c, 1.3, col);
     p.circle_filled(pos2(c.x - s * 0.42, c.y - s * 0.42), 1.3, col);
     p.circle_filled(pos2(c.x + s * 0.42, c.y + s * 0.42), 1.3, col);
+}
+
+/// Fonte OBS / transmissao externa (circulos concentricos de broadcast).
+pub fn paint_obs_source(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.44;
+    let st = Stroke::new(1.35_f32, col);
+    p.circle_filled(c, (s * 0.24).max(1.5), col);
+    p.circle_stroke(c, s * 0.56, st);
+    p.circle_stroke(c, s * 0.90, st);
+}
+
+/// Girar/Inverter midia (`OrientationIcon`).
+pub fn paint_orientation(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.44;
+    let st = Stroke::new(1.4_f32, col);
+    let mut pts = Vec::with_capacity(11);
+    for i in 0..=10 {
+        let a = -0.35 + (i as f32 / 10.0) * (std::f32::consts::PI * 1.45);
+        pts.push(pos2(c.x + a.cos() * s * 0.72, c.y + a.sin() * s * 0.72));
+    }
+    if let Some(&end) = pts.last() {
+        p.add(egui::Shape::line(pts, st));
+        p.line_segment([end, pos2(end.x + s * 0.36, end.y - s * 0.08)], st);
+        p.line_segment([end, pos2(end.x + s * 0.04, end.y - s * 0.38)], st);
+    }
+}
+
+/// Lupa de zoom (`ZoomIcon`).
+pub fn paint_zoom(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.42;
+    let st = Stroke::new(1.4_f32, col);
+    let lc = pos2(c.x - s * 0.16, c.y - s * 0.16);
+    p.circle_stroke(lc, s * 0.52, st);
+    p.line_segment(
+        [pos2(lc.x + s * 0.38, lc.y + s * 0.38), pos2(c.x + s * 0.78, c.y + s * 0.78)],
+        Stroke::new(1.6_f32, col),
+    );
+}
+
+/// Hiperfoco (`HyperfocusIcon`: alvo com cantos e estrela central).
+pub fn paint_hyperfocus(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.45;
+    let st = Stroke::new(1.35_f32, col);
+    p.circle_stroke(c, s * 0.74, st);
+    p.circle_filled(c, (s * 0.24).max(1.5), col);
+    p.line_segment([pos2(c.x - s, c.y), pos2(c.x - s * 0.48, c.y)], st);
+    p.line_segment([pos2(c.x + s * 0.48, c.y), pos2(c.x + s, c.y)], st);
+    p.line_segment([pos2(c.x, c.y - s), pos2(c.x, c.y - s * 0.48)], st);
+    p.line_segment([pos2(c.x, c.y + s * 0.48), pos2(c.x, c.y + s)], st);
+}
+
+/// Mouse de controle remoto sobre a midia.
+pub fn paint_remote_mouse(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.42;
+    let st = Stroke::new(1.35_f32, col);
+    let r = Rect::from_center_size(c, vec2(s * 1.15, s * 1.65));
+    p.rect_stroke(r, Rounding::same(s * 0.55), st);
+    p.line_segment([pos2(c.x, r.top() + s * 0.22), pos2(c.x, r.top() + s * 0.62)], st);
+}
+
+/// Clipe de anexo para envio de arquivos e imagens no chat.
+pub fn paint_paperclip(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    let s = sz * 0.44;
+    let st = Stroke::new(1.4_f32, col);
+    p.add(egui::Shape::line(
+        vec![
+            pos2(c.x + s * 0.48, c.y - s * 0.35),
+            pos2(c.x - s * 0.20, c.y + s * 0.35),
+            pos2(c.x - s * 0.56, c.y + s * 0.00),
+            pos2(c.x + s * 0.16, c.y - s * 0.72),
+            pos2(c.x + s * 0.64, c.y - s * 0.24),
+            pos2(c.x - s * 0.14, c.y + s * 0.56),
+            pos2(c.x - s * 0.58, c.y + s * 0.72),
+        ],
+        st,
+    ));
 }

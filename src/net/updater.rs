@@ -15,22 +15,36 @@ use crate::net::auth::build_http_agent;
 use crate::net::protocol::{is_safe_http_url, open_external_url};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Repositorio do GitHub onde ficam as releases (`usuario/repositorio`). Vem do build: o
-/// `build-installer.ps1` le do `git remote` e o GitHub Actions usa o proprio repositorio.
+/// Repositorio do GitHub onde ficam as releases (`usuario/repositorio`). O GitHub Actions passa
+/// o proprio repositorio; sem isso, vale o repositorio oficial do Go Live - Lite.
+pub const DEFAULT_GITHUB_REPO: &str = "command-bat/golive-lite";
 pub const GITHUB_REPO: &str = match option_env!("GOLIVE_LITE_GITHUB_REPO") {
-    Some(r) => r,
-    None => "",
+    Some(r) if !r.is_empty() => r,
+    _ => DEFAULT_GITHUB_REPO,
 };
 
 /// Retorna a URL da ultima release no GitHub (override: `GOLIVE_LITE_UPDATE_URL`).
 pub fn update_manifest_url() -> String {
-    if let Ok(raw) = std::env::var("GOLIVE_LITE_UPDATE_URL") {
-        let trimmed = raw.trim();
-        if is_safe_http_url(trimmed) {
-            return trimmed.to_string();
-        }
+    if let Some(url) = update_url_override() {
+        return url;
     }
     github_latest_release_url(GITHUB_REPO).unwrap_or_default()
+}
+
+/// `GOLIVE_LITE_UPDATE_URL` (testes): usa so essa URL, sem a API nem o GitHub.
+pub fn update_url_override() -> Option<String> {
+    let raw = std::env::var("GOLIVE_LITE_UPDATE_URL").ok()?;
+    let trimmed = raw.trim();
+    is_safe_http_url(trimmed).then(|| trimmed.to_string())
+}
+
+/// Manifesto servido pela API do Go Live (`GET /lite/version`). A API le a mesma release do
+/// GitHub e junta o que o admin decidiu (forcar para todos, versao minima); se ela falhar,
+/// o app vai direto no GitHub.
+pub fn api_manifest_url(http_base: &str) -> Option<String> {
+    let base = http_base.trim().trim_end_matches('/');
+    let url = format!("{}/lite/version", base);
+    is_safe_http_url(&url).then_some(url)
 }
 
 pub fn github_latest_release_url(repo: &str) -> Option<String> {
@@ -139,6 +153,14 @@ pub fn parse_update_manifest_json(raw: &str) -> Result<UpdateManifest, String> {
 
 /// Avalia se ha atualizacao mais recente e se ela e obrigatoria (`mandatory` ou `current < min_version`).
 pub fn evaluate_update(manifest: &UpdateManifest, current_version: &str) -> Option<AvailableUpdate> {
+    evaluate_update_for_mods(manifest, current_version, is_mods_build())
+}
+
+pub fn evaluate_update_for_mods(
+    manifest: &UpdateManifest,
+    current_version: &str,
+    wants_mods: bool,
+) -> Option<AvailableUpdate> {
     if compare_semver(&manifest.version, current_version) != Ordering::Greater {
         return None;
     }
@@ -151,7 +173,7 @@ pub fn evaluate_update(manifest: &UpdateManifest, current_version: &str) -> Opti
         .is_some_and(|min| compare_semver(current_version, min) == Ordering::Less);
 
     let is_mandatory = manifest.mandatory || below_min;
-    let (raw_url, raw_sha) = pick_build_artifact(manifest, is_mods_build());
+    let (raw_url, raw_sha) = pick_build_artifact(manifest, wants_mods);
     let download_url = raw_url.trim().to_string();
     let release_page_url = manifest
         .release_page_url
@@ -188,7 +210,17 @@ pub const fn is_mods_build() -> bool {
     cfg!(any(
         feature = "mod_ferramentas",
         feature = "mod_permissoes_chamada",
-        feature = "mod_perfil"
+        feature = "mod_perfil",
+        feature = "mod_amigos",
+        feature = "mod_mensagens",
+        feature = "mod_grupos",
+        feature = "mod_temas",
+        feature = "mod_loja",
+        feature = "mod_paginas_golive",
+        feature = "mod_gravacao",
+        feature = "mod_midia_sala",
+        feature = "mod_controle_remoto",
+        feature = "mod_chat_avancado"
     ))
 }
 
@@ -760,5 +792,400 @@ mod github_tests {
         assert_eq!(m.notes.as_deref(), Some("Novidades legais"));
         assert_eq!(github_latest_release_url("a/b").as_deref(), Some("https://api.github.com/repos/a/b/releases/latest"));
         assert!(github_latest_release_url("a/b/c").is_none());
+    }
+
+    #[test]
+    fn evaluates_update_according_to_wants_mods() {
+        let m = UpdateManifest {
+            version: "0.2.0".into(),
+            min_version: None,
+            mandatory: false,
+            download_url: "https://cdn/golive-lite-core.exe".into(),
+            mods_download_url: Some("https://cdn/golive-lite-mods.exe".into()),
+            mods_sha256: Some("b".repeat(64)),
+            release_page_url: None,
+            sha256: Some("a".repeat(64)),
+            notes: None,
+            published_at: None,
+        };
+        let core_upd = evaluate_update_for_mods(&m, "0.1.2", false).unwrap();
+        assert!(core_upd.download_url.ends_with("golive-lite-core.exe"));
+        assert_eq!(core_upd.sha256.as_deref(), Some("a".repeat(64).as_str()));
+
+        let mods_upd = evaluate_update_for_mods(&m, "0.1.2", true).unwrap();
+        assert!(mods_upd.download_url.ends_with("golive-lite-mods.exe"));
+        assert_eq!(mods_upd.sha256.as_deref(), Some("b".repeat(64).as_str()));
+    }
+}
+
+// --- Gerenciador de Modificacoes & Troca Core/Mods (API + GitHub) ---------------------------
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModCatalogItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_active_status")]
+    pub status: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+fn default_active_status() -> String {
+    "active".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModsApplyOutcome {
+    AppliedInPlace,
+    NeedsBinarySwitch { want_mods: bool },
+}
+
+pub fn builtin_mod_catalog_fallback() -> Vec<RemoteModCatalogItem> {
+    crate::config::ALL_BUILTIN_MODS
+        .iter()
+        .map(|&(id, name, description)| RemoteModCatalogItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            status: "active".to_string(),
+            version: APP_VERSION.to_string(),
+            download_url: None,
+            file_name: None,
+            sha256: None,
+        })
+        .collect()
+}
+
+fn parse_mod_catalog_json(raw: &str) -> Option<Vec<RemoteModCatalogItem>> {
+    #[derive(Deserialize)]
+    struct Wrap {
+        modifications: Vec<RemoteModCatalogItem>,
+    }
+    let parsed: Wrap = serde_json::from_str(raw).ok()?;
+    let filtered: Vec<RemoteModCatalogItem> = parsed
+        .modifications
+        .into_iter()
+        .filter(|m| m.status != "disabled" && !m.id.trim().is_empty())
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+/// Busca o catalogo de modificacoes na API (`/lite/modifications`) e, se falhar, no GitHub Releases.
+pub fn fetch_modifications_catalog(http_base: &str) -> Vec<RemoteModCatalogItem> {
+    let Ok(agent) = build_http_agent(Duration::from_secs(5)) else {
+        return builtin_mod_catalog_fallback();
+    };
+    let base = http_base.trim().trim_end_matches('/');
+    let api_url = format!("{}/lite/modifications", base);
+    if is_safe_http_url(&api_url) {
+        if let Some(txt) = fetch_small_text(&agent, &api_url) {
+            if let Some(mods) = parse_mod_catalog_json(&txt) {
+                return mods;
+            }
+        }
+    }
+    let gh_url = format!(
+        "https://github.com/{}/releases/latest/download/modifications.json",
+        GITHUB_REPO.trim().trim_matches('/')
+    );
+    if let Some(txt) = fetch_small_text(&agent, &gh_url) {
+        if let Some(mods) = parse_mod_catalog_json(&txt) {
+            return mods;
+        }
+    }
+    builtin_mod_catalog_fallback()
+}
+
+/// Persiste `modifications.json` + `mods/<id>.mod.json` ao lado do executavel e apaga desmarcadas.
+pub fn apply_modifications_selection(
+    selected_ids: &[String],
+    catalog: &[RemoteModCatalogItem],
+) -> Result<ModsApplyOutcome, String> {
+    let cur_exe = std::env::current_exe()
+        .map_err(|e| format!("nao foi possivel localizar o executavel: {e}"))?;
+    let exe_dir = cur_exe
+        .parent()
+        .ok_or_else(|| "diretorio do executavel invalido".to_string())?;
+    let mods_dir = exe_dir.join("mods");
+
+    let mut clean: Vec<String> = Vec::new();
+    for raw in selected_ids {
+        let id = raw.trim().to_ascii_lowercase();
+        let valid = !id.is_empty()
+            && id.len() <= 40
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if valid && !clean.contains(&id) {
+            clean.push(id);
+        }
+    }
+
+    if !clean.is_empty() {
+        std::fs::create_dir_all(&mods_dir)
+            .map_err(|e| format!("falha ao criar pasta mods: {e}"))?;
+    }
+
+    if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(id) = name.strip_suffix(".mod.json") {
+                if !clean.iter().any(|c| c == id) {
+                    let _ = std::fs::remove_file(entry.path());
+                    let _ = std::fs::remove_dir_all(mods_dir.join(id));
+                }
+            }
+        }
+    }
+
+    for id in &clean {
+        let cat = catalog.iter().find(|m| m.id == *id);
+        if let Some(entry) = cat {
+            if let Some(ref dl) = entry.download_url {
+                if is_safe_http_url(dl) {
+                    let agent = build_http_agent(Duration::from_secs(15))?;
+                    let resp = agent
+                        .get(dl)
+                        .call()
+                        .map_err(|e| format!("falha ao baixar payload de {}: {e}", entry.name))?;
+                    let mut bytes = Vec::new();
+                    resp.into_reader()
+                        .take(32 * 1024 * 1024)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| format!("falha ao ler arquivo de {}: {e}", entry.name))?;
+                    if let Some(ref want) = entry.sha256 {
+                        let got = sha256_hex(&bytes);
+                        if !got.eq_ignore_ascii_case(want) {
+                            return Err(format!("checksum invalido para modificacao {}", entry.name));
+                        }
+                    }
+                    let fname = entry
+                        .file_name
+                        .as_deref()
+                        .filter(|f| !f.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) && !f.starts_with('.'))
+                        .unwrap_or("payload.bin");
+                    let dest_dir = mods_dir.join(id);
+                    std::fs::create_dir_all(&dest_dir)
+                        .map_err(|e| format!("falha ao criar pasta da mod {}: {e}", entry.name))?;
+                    std::fs::write(dest_dir.join(fname), &bytes)
+                        .map_err(|e| format!("falha ao salvar payload da mod {}: {e}", entry.name))?;
+                }
+            }
+        }
+        let body = serde_json::json!({
+            "id": id,
+            "name": cat.map(|c| c.name.as_str()).unwrap_or(id.as_str()),
+            "version": cat.map(|c| c.version.as_str()).filter(|v| !v.is_empty()).unwrap_or(APP_VERSION),
+            "fileName": cat.and_then(|c| c.file_name.as_deref()),
+            "sha256": cat.and_then(|c| c.sha256.as_deref()),
+            "installed": true,
+        });
+        let txt = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
+        std::fs::write(mods_dir.join(format!("{id}.mod.json")), txt)
+            .map_err(|e| format!("falha ao registrar modificacao {id}: {e}"))?;
+    }
+
+    if clean.is_empty() && mods_dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    let manifest = serde_json::json!({
+        "schemaVersion": 1,
+        "app": crate::config::INTERNAL_APP_DIR_NAME,
+        "installed": clean,
+    });
+    let manifest_txt = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".to_string());
+    std::fs::write(exe_dir.join("modifications.json"), manifest_txt)
+        .map_err(|e| format!("falha ao salvar modifications.json: {e}"))?;
+
+    let want_mods = !clean.is_empty();
+    if want_mods != is_mods_build() {
+        Ok(ModsApplyOutcome::NeedsBinarySwitch { want_mods })
+    } else {
+        Ok(ModsApplyOutcome::AppliedInPlace)
+    }
+}
+
+/// Busca o executavel correspondente (`golive-lite-core.exe` ou `golive-lite-mods.exe`) para
+/// trocar o sabor do binario na mesma versao ou mais recente.
+pub fn fetch_binary_switch_target(
+    http_base: &str,
+    want_mods: bool,
+) -> Result<AvailableUpdate, String> {
+    let agent = build_http_agent(Duration::from_secs(10))?;
+    let sources: Vec<String> = match update_url_override() {
+        Some(url) => vec![url],
+        None => api_manifest_url(http_base)
+            .into_iter()
+            .chain(Some(update_manifest_url()).filter(|u| !u.is_empty()))
+            .collect(),
+    };
+    let mut last_err = "sem fonte de download configurada".to_string();
+    for url in sources {
+        match fetch_update_manifest(&agent, &url, None) {
+            Ok(Some((manifest, _))) => {
+                let (dl_raw, sha_raw) = pick_build_artifact(&manifest, want_mods);
+                let dl = dl_raw.trim().to_string();
+                let sha = sha_raw.map(|s| s.trim().to_ascii_lowercase());
+                if is_safe_http_url(&dl) {
+                    return Ok(AvailableUpdate {
+                        version: manifest.version.trim().trim_start_matches(['v', 'V']).to_string(),
+                        current_version: APP_VERSION.to_string(),
+                        is_mandatory: false,
+                        download_url: dl,
+                        release_page_url: manifest.release_page_url,
+                        sha256: sha,
+                        notes: manifest.notes,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("Nao foi possivel obter o binario {}: {}", if want_mods { ASSET_MODS } else { ASSET_CORE }, last_err))
+}
+
+pub fn mod_needs_update(
+    local_ver: Option<&str>,
+    local_sha: Option<&str>,
+    remote: &RemoteModCatalogItem,
+) -> bool {
+    if remote.download_url.is_none() {
+        return false;
+    }
+    if let (Some(lv), rv) = (local_ver, remote.version.trim()) {
+        let lv = lv.trim();
+        if !rv.is_empty() && !lv.is_empty() && compare_semver(rv, lv) == Ordering::Greater {
+            return true;
+        }
+    }
+    if let Some(rsha) = remote.sha256.as_deref().filter(|s| !s.is_empty()) {
+        return !local_sha
+            .map(|l| l.eq_ignore_ascii_case(rsha))
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Atualiza automaticamente os payloads locais das modificacoes instaladas caso haja versao/hash mais novo.
+/// Nao faz nenhuma chamada de rede quando `installed_ids` esta vazio (Core puro).
+pub fn sync_installed_modifications_updates(
+    http_base: &str,
+    installed_ids: &[String],
+) -> Result<Vec<String>, String> {
+    if installed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cur_exe = std::env::current_exe()
+        .map_err(|e| format!("nao foi possivel localizar o executavel: {e}"))?;
+    let exe_dir = cur_exe
+        .parent()
+        .ok_or_else(|| "diretorio do executavel invalido".to_string())?;
+    let mods_dir = exe_dir.join("mods");
+
+    let catalog = fetch_modifications_catalog(http_base);
+    let mut updated_names = Vec::new();
+    let agent = build_http_agent(Duration::from_secs(15))?;
+
+    for id in installed_ids {
+        let Some(remote) = catalog.iter().find(|m| &m.id == id && m.status == "active") else {
+            continue;
+        };
+        let mod_json_path = mods_dir.join(format!("{id}.mod.json"));
+        let local_meta = std::fs::read_to_string(&mod_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let local_ver = local_meta
+            .as_ref()
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_str());
+        let local_sha = local_meta
+            .as_ref()
+            .and_then(|v| v.get("sha256"))
+            .and_then(|v| v.as_str());
+
+        if !mod_needs_update(local_ver, local_sha, remote) {
+            continue;
+        }
+        let Some(ref dl) = remote.download_url else {
+            continue;
+        };
+        if !is_safe_http_url(dl) {
+            continue;
+        }
+
+        let resp = agent
+            .get(dl)
+            .call()
+            .map_err(|e| format!("falha ao atualizar modificacao {}: {e}", remote.name))?;
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        resp.into_reader()
+            .take(32 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("falha ao ler atualizacao de {}: {e}", remote.name))?;
+        if let Some(ref want) = remote.sha256 {
+            let got = sha256_hex(&bytes);
+            if !got.eq_ignore_ascii_case(want) {
+                return Err(format!("checksum invalido na atualizacao de {}", remote.name));
+            }
+        }
+        let fname = remote
+            .file_name
+            .as_deref()
+            .filter(|f| !f.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) && !f.starts_with('.'))
+            .unwrap_or("payload.bin");
+        let dest_dir = mods_dir.join(id);
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("falha ao criar pasta da mod {}: {e}", remote.name))?;
+        std::fs::write(dest_dir.join(fname), &bytes)
+            .map_err(|e| format!("falha ao gravar atualizacao de {}: {e}", remote.name))?;
+
+        std::fs::create_dir_all(&mods_dir).ok();
+        let body = serde_json::json!({
+            "id": id,
+            "name": remote.name,
+            "version": if remote.version.is_empty() { APP_VERSION } else { remote.version.as_str() },
+            "fileName": fname,
+            "sha256": remote.sha256,
+            "installed": true,
+        });
+        let txt = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
+        std::fs::write(&mod_json_path, txt).ok();
+        updated_names.push(remote.name.clone());
+    }
+
+    Ok(updated_names)
+}
+
+#[cfg(test)]
+mod mod_sync_tests {
+    use super::{mod_needs_update, RemoteModCatalogItem};
+
+    #[test]
+    fn detects_mod_updates_by_version_or_sha256() {
+        let item = RemoteModCatalogItem {
+            id: "temas".into(),
+            name: "Temas".into(),
+            description: String::new(),
+            status: "active".into(),
+            version: "0.1.3".into(),
+            download_url: Some("https://cdn.example.com/temas.bin".into()),
+            file_name: Some("temas.bin".into()),
+            sha256: Some("a".repeat(64)),
+        };
+        assert!(mod_needs_update(Some("0.1.2"), Some(&"a".repeat(64)), &item));
+        assert!(mod_needs_update(Some("0.1.3"), Some(&"b".repeat(64)), &item));
+        assert!(!mod_needs_update(Some("0.1.3"), Some(&"a".repeat(64)), &item));
     }
 }

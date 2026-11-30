@@ -1,6 +1,6 @@
 [package]
 name = "golive-lite-setup"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Instalador e desinstalador nativo Win32 para o Go Live - Lite (Go Live Lite - Desktop)"
 

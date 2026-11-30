@@ -406,6 +406,10 @@ pub enum WebRtcCommand {
         channel: String,
         peer_id: String,
     },
+    RequestReconnect {
+        channel: String,
+        peer_id: String,
+    },
     SendVideoSample {
         channel: String,
         data: Bytes,
@@ -988,6 +992,17 @@ async fn create_peer_connection(
     .await
     .ok()
     .map(Arc::new)
+}
+
+/// Cria uma `RTCPeerConnection` dedicada (DataChannels de Controle Remoto) reusando o mesmo
+/// pipeline ICE/STUN/TURN do WebRTC principal.
+#[cfg(feature = "mod_controle_remoto")]
+pub async fn create_rc_peer_connection(
+    ice_servers: &[IceServerConfig],
+) -> Option<Arc<RTCPeerConnection>> {
+    let api = build_webrtc_api();
+    let (sanitized, _) = sanitize_ice_servers(ice_servers.to_vec());
+    create_peer_connection(&api, sanitized).await
 }
 
 /// Extrai o primeiro `a=mid:` (padrao `"0"`) e `a=ice-ufrag:` de um SDP local.
@@ -2159,6 +2174,46 @@ pub fn spawn_webrtc_actor(
                                 },
                             });
                         }
+                        WebRtcCommand::RequestReconnect { channel, peer_id } => {
+                            let (stale_pc, had_pc) = {
+                                let mut st = state.lock().await;
+                                let key = (channel.clone(), peer_id.clone());
+                                st.stopped_by_us.remove(&key);
+                                if let Some(entry) = st.recv_pcs.get(&key) {
+                                    let frames = entry.recv_counters.frames_decoded.load(Ordering::Relaxed);
+                                    let up = ice_is_up(entry.pc.ice_connection_state());
+                                    if frames == 0 || !up {
+                                        st.pending_recv_ice.remove(&key);
+                                        st.remote_video_mailbox.remove(&channel, &peer_id);
+                                        let removed = st.recv_pcs.remove(&key).map(|e| e.pc);
+                                        (removed, true)
+                                    } else {
+                                        (None, true)
+                                    }
+                                } else {
+                                    (None, false)
+                                }
+                            };
+                            if let Some(pc) = stale_pc {
+                                let _ = pc.close().await;
+                            }
+                            let _ = sig_tx.send(SignalingCommand::SendSignal {
+                                to: peer_id,
+                                data: SignalData {
+                                    channel: Some(channel),
+                                    role: Some("viewer".to_string()),
+                                    kind: Some(
+                                        if had_pc {
+                                            "reconnect-request"
+                                        } else {
+                                            "resume"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    ..Default::default()
+                                },
+                            });
+                        }
                         WebRtcCommand::SendVideoSample {
                             channel,
                             data,
@@ -2486,7 +2541,9 @@ fn build_webrtc_api_internal(vnet: Option<Arc<webrtc::util::vnet::net::Net>>) ->
         RTPCodecType::Video,
     );
 
-    // 4. Fallback High Level 5.0 (640032) para 4K em navegadores Chromium/Electron
+    // 4. Fallback Level 4.2 compatível com OpenH264 (Constrained Baseline 42e02a + Main 4d002a).
+    // Nao anunciamos High Profile (640032) porque OpenH264 nao decodifica High 8x8 DCT e o
+    // transmissor web ficaria preso enviando frames nao decodificaveis para este cliente.
     let _ = m.register_codec(
         RTCRtpCodecParameters {
             capability: RTCRtpCodecCapability {
@@ -2494,11 +2551,28 @@ fn build_webrtc_api_internal(vnet: Option<Arc<webrtc::util::vnet::net::Net>>) ->
                 clock_rate: 90_000,
                 channels: 0,
                 sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e02a"
+                        .to_string(),
+                rtcp_feedback: video_rtcp_feedback.clone(),
+            },
+            payload_type: 123,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    );
+
+    let _ = m.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_H264.to_string(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a"
                         .to_string(),
                 rtcp_feedback: video_rtcp_feedback,
             },
-            payload_type: 123,
+            payload_type: 124,
             ..Default::default()
         },
         RTPCodecType::Video,
@@ -3200,14 +3274,28 @@ async fn handle_signal(
                         Arc::new(std::sync::Mutex::new(Some(Instant::now())));
                     {
                         let unconn_ice = unconnected_since.clone();
+                        let fail_tx = self_cmd_tx.clone();
+                        let fail_ch = channel.clone();
+                        let fail_peer = from.to_string();
                         pc.on_ice_connection_state_change(Box::new(move |s: RTCIceConnectionState| {
                             let unconn_ice = unconn_ice.clone();
+                            let fail_tx = fail_tx.clone();
+                            let fail_ch = fail_ch.clone();
+                            let fail_peer = fail_peer.clone();
                             Box::pin(async move {
-                                let mut g = unconn_ice.lock().unwrap_or_else(|e| e.into_inner());
-                                if ice_is_up(s) {
-                                    *g = None;
-                                } else if g.is_none() {
-                                    *g = Some(Instant::now());
+                                {
+                                    let mut g = unconn_ice.lock().unwrap_or_else(|e| e.into_inner());
+                                    if ice_is_up(s) {
+                                        *g = None;
+                                    } else if g.is_none() {
+                                        *g = Some(Instant::now());
+                                    }
+                                }
+                                if s == RTCIceConnectionState::Failed {
+                                    let _ = fail_tx.send(WebRtcCommand::RequestReconnect {
+                                        channel: fail_ch,
+                                        peer_id: fail_peer,
+                                    });
                                 }
                             })
                         }));
@@ -3546,10 +3634,21 @@ async fn handle_signal(
                                                                 role: Some("viewer".to_string()),
                                                                 kind: Some("quality".to_string()),
                                                                 tier: Some(tier.to_string()),
-                                                                idle: if idle { Some(true) } else { None },
+                                                                idle: Some(idle),
                                                                 ..Default::default()
                                                             },
                                                         });
+                                                        if resuming && media_ssrc != 0 {
+                                                            if let Some(pc_ref) = pc_weak.upgrade() {
+                                                                let pli: Box<dyn webrtc::rtcp::packet::Packet + Send + Sync> =
+                                                                    Box::new(PictureLossIndication {
+                                                                        sender_ssrc: 0,
+                                                                        media_ssrc,
+                                                                    });
+                                                                let _ = pc_ref.write_rtcp(&[pli]).await;
+                                                                last_pli_at = Instant::now();
+                                                            }
+                                                        }
                                                     }
 
                                                     if needs_pli.load(Ordering::Acquire)
@@ -3592,39 +3691,78 @@ async fn handle_signal(
                     (pc, local_ice)
                 };
 
-                if pc.set_remote_description(offer).await.is_ok() {
-                    let queued = {
-                        let mut st = state.lock().await;
-                        if let Some(entry) = st.recv_pcs.get_mut(&key) {
-                            entry.remote_desc_set = true;
-                        }
-                        st.pending_recv_ice.remove(&key).unwrap_or_default()
-                    };
-                    for c in queued {
-                        add_remote_ice_with_mdns_fallback(&pc, c).await;
+                if let Err(err) = pc.set_remote_description(offer).await {
+                    crate::diag_warn!(
+                        "webrtc",
+                        "falha set_remote_description em offer de {} ({}): {}",
+                        from,
+                        channel,
+                        err
+                    );
+                    let removed = state.lock().await.recv_pcs.remove(&key).map(|e| e.pc);
+                    if let Some(broken) = removed {
+                        let _ = broken.close().await;
                     }
-                    if let Ok(answer) = pc.create_answer(None).await {
-                        if pc.set_local_description(answer.clone()).await.is_ok() {
-                            if let Ok(sdp_val) = serde_json::to_value(&answer) {
-                                let _ = sig_tx.send(SignalingCommand::SendSignal {
-                                    to: from.to_string(),
-                                    data: SignalData {
-                                        channel: Some(channel.clone()),
-                                        role: Some("viewer".to_string()),
-                                        kind: Some("answer".to_string()),
-                                        sdp: Some(sdp_val),
-                                        ..Default::default()
-                                    },
-                                });
-                            }
-                            flush_local_ice(
-                                &local_ice,
-                                &answer.sdp,
-                                sig_tx,
+                    return;
+                }
+                let queued = {
+                    let mut st = state.lock().await;
+                    if let Some(entry) = st.recv_pcs.get_mut(&key) {
+                        entry.remote_desc_set = true;
+                    }
+                    st.pending_recv_ice.remove(&key).unwrap_or_default()
+                };
+                for c in queued {
+                    add_remote_ice_with_mdns_fallback(&pc, c).await;
+                }
+                match pc.create_answer(None).await {
+                    Ok(answer) => {
+                        if let Err(err) = pc.set_local_description(answer.clone()).await {
+                            crate::diag_warn!(
+                                "webrtc",
+                                "falha set_local_description em answer para {} ({}): {}",
                                 from,
-                                &channel,
-                                "viewer",
+                                channel,
+                                err
                             );
+                            let removed = state.lock().await.recv_pcs.remove(&key).map(|e| e.pc);
+                            if let Some(broken) = removed {
+                                let _ = broken.close().await;
+                            }
+                            return;
+                        }
+                        if let Ok(sdp_val) = serde_json::to_value(&answer) {
+                            let _ = sig_tx.send(SignalingCommand::SendSignal {
+                                to: from.to_string(),
+                                data: SignalData {
+                                    channel: Some(channel.clone()),
+                                    role: Some("viewer".to_string()),
+                                    kind: Some("answer".to_string()),
+                                    sdp: Some(sdp_val),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        flush_local_ice(
+                            &local_ice,
+                            &answer.sdp,
+                            sig_tx,
+                            from,
+                            &channel,
+                            "viewer",
+                        );
+                    }
+                    Err(err) => {
+                        crate::diag_warn!(
+                            "webrtc",
+                            "falha create_answer para {} ({}): {}",
+                            from,
+                            channel,
+                            err
+                        );
+                        let removed = state.lock().await.recv_pcs.remove(&key).map(|e| e.pc);
+                        if let Some(broken) = removed {
+                            let _ = broken.close().await;
                         }
                     }
                 }
@@ -6400,5 +6538,49 @@ mod tests {
             mb.recycle_buf(Vec::with_capacity(128));
         }
         assert_eq!(mb.recycle_pool.lock().unwrap().len(), MAX_RECYCLED_FRAME_BUFS);
+    }
+
+    #[tokio::test]
+    async fn test_webrtc_api_avoids_high_profile_640032() {
+        let api = build_webrtc_api();
+        let sender_pc = api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("sender pc");
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_H264.to_string(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_string(),
+                ..Default::default()
+            },
+            "video".to_string(),
+            "test-stream".to_string(),
+        ));
+        sender_pc
+            .add_track(track as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .expect("add track");
+        let offer = sender_pc.create_offer(None).await.expect("create offer");
+        assert!(!offer.sdp.contains("640032"), "High profile 640032 must not be offered to OpenH264 peers");
+        assert!(offer.sdp.contains("42e01f"));
+        assert!(offer.sdp.contains("42e02a"));
+
+        let recv_pc = api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("recv pc");
+        recv_pc
+            .set_remote_description(offer)
+            .await
+            .expect("set remote offer");
+        let answer = recv_pc.create_answer(None).await.expect("create answer");
+        assert!(!answer.sdp.contains("640032"));
+        assert!(answer.sdp.contains("42e01f") || answer.sdp.contains("42e033"));
+        let _ = sender_pc.close().await;
+        let _ = recv_pc.close().await;
     }
 }

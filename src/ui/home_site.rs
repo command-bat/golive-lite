@@ -146,6 +146,20 @@ pub fn render(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         }
     }
 
+    #[cfg(feature = "mod_grupos")]
+    if app.has_modification(crate::config::MOD_GRUPOS) {
+        if app.groups_mod.is_none() {
+            app.groups_mod = Some(Box::new(crate::ui::groups_view::GroupsModState::new()));
+        }
+        egui::SidePanel::left("home_group_rail_panel")
+            .resizable(false)
+            .exact_width(82.0)
+            .frame(egui::Frame::none().fill(PAGE).inner_margin(egui::Margin { left: 12.0, right: 0.0, top: 12.0, bottom: 12.0 }))
+            .show(ctx, |ui| {
+                crate::ui::groups_view::render_group_rail(app, ui, ctx);
+            });
+    }
+
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(PAGE))
         .show(ctx, |ui| {
@@ -238,6 +252,12 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     let p = ui.painter();
                     p.text(pos2(av.right() + 6.0, r.center().y), Align2::LEFT_CENTER, &shown, semibold(14.0), Z300);
                     svg_icon::paint(p, "md_expand_more", svg_icon::MD_EXPAND_MORE, pos2(r.right() - 14.0, r.center().y), 16.0, Z400);
+                    #[cfg(feature = "mod_mensagens")]
+                    if app.has_modification(crate::config::MOD_MENSAGENS)
+                        && app.dm_mod.as_ref().is_some_and(|d| d.total_unread > 0)
+                    {
+                        p.circle_filled(pos2(av.right() - 1.0, av.top() + 2.0), 4.5, EMERALD_500);
+                    }
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         if app.logged_account.is_some() {
                             app.home_user_menu_open = !app.home_user_menu_open;
@@ -251,15 +271,26 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 
                 crate::ui::top_banners::alerts_bell_button(app, ui, 32.0);
 
-                // Navegacao secundaria (`px-2.5 py-1.5 text-sm text-zinc-400 hover:bg-zinc-900`)
-                let nav: [(&str, &str, NavIcon); 4] = [
-                    ("Bot para Discord", "https://golive.nemtudo.me/discord-bot", NavIcon::Discord),
-                    ("Temas", "https://golive.nemtudo.me/workshop", NavIcon::Palette),
-                    ("Pro", "https://golive.nemtudo.me/pro", NavIcon::Pro),
-                    ("Square Cloud", "https://go.nemtudo.me/square-link", NavIcon::Square),
+                // `SECONDARY` do `SiteHeader`: Square Cloud, Pro, Temas, Bot para Discord ("App
+                // para PC" some dentro de um app, como no site). Pro e Temas so com as modificacoes.
+                // Mensagens e Amigos ficam no menu da conta, como no site.
+                let show_temas = app.has_modification(crate::config::MOD_TEMAS);
+                let show_loja = app.has_modification(crate::config::MOD_LOJA);
+                let (pro_label, pro_icon) = pro_offer(app);
+
+                let nav: [(&str, &str, NavIcon, bool); 5] = [
+                    ("Bot para Discord", "https://golive.nemtudo.me/discord-bot", NavIcon::Discord, true),
+                    ("Temas", "workshop", NavIcon::Palette, show_temas),
+                    ("Loja", "store", NavIcon::Shop, show_loja),
+                    (pro_label, "pro", pro_icon, true),
+                    ("Square Cloud", "https://go.nemtudo.me/square-link", NavIcon::Square, true),
                 ];
-                for (label, url, icon) in nav {
-                    let tw = ui.fonts(|f| f.layout_no_wrap(label.into(), FontId::proportional(14.0), Z400).size().x);
+                for (label, action, icon, visible) in nav {
+                    if !visible {
+                        continue;
+                    }
+                    let display_label = label.to_string();
+                    let tw = ui.fonts(|f| f.layout_no_wrap(display_label.clone(), FontId::proportional(14.0), Z400).size().x);
                     let (r, resp) = ui.allocate_exact_size(vec2(10.0 + 16.0 + 6.0 + tw + 10.0, 32.0), Sense::click());
                     let hov = resp.hovered();
                     let col = if hov { Z50 } else { Z400 };
@@ -269,13 +300,35 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     let ic = pos2(r.left() + 10.0 + 8.0, r.center().y);
                     match icon {
                         NavIcon::Square => icons::paint_square_cloud(ui.painter(), ic, 15.0, col),
-                        NavIcon::Pro => icons::paint_verified_seal(ui.painter(), ic, 6.5, crate::net::protocol::VerifiedTone::Blue),
+                        NavIcon::Pro(tone) => icons::paint_verified_seal(ui.painter(), ic, 6.5, tone),
+                        NavIcon::Gift => svg_icon::paint(ui.painter(), "md_card_giftcard", svg_icon::MD_CARD_GIFTCARD, ic, 16.0, EMERALD_500),
                         NavIcon::Palette => svg_icon::paint(ui.painter(), "md_palette", svg_icon::MD_PALETTE, ic, 16.0, col),
+                        NavIcon::Shop => icons::paint_shop(ui.painter(), ic, 15.0, col),
                         NavIcon::Discord => icons::paint_discord(ui.painter(), ic, 16.0, col),
                     }
-                    ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), col);
-                    if resp.on_hover_text(url).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        crate::ui::external_link::request(url);
+                    ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, &display_label, FontId::proportional(14.0), col);
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        match action {
+                            "pro" => {
+                                app.open_pro_page(ctx);
+                            }
+                            #[cfg(feature = "mod_temas")]
+                            "workshop" => {
+                                let tok = app.config.account_token.clone();
+                                let th = app.themes_mod.get_or_insert_with(|| Box::new(crate::ui::themes_view::ThemesState::new()));
+                                th.open_workshop(tok, ctx);
+                            }
+                            #[cfg(feature = "mod_loja")]
+                            "store" => {
+                                let tok = app.config.account_token.clone();
+                                let st = app.store_mod.get_or_insert_with(|| Box::new(crate::ui::store_view::StoreState::new()));
+                                st.open_with_tab(crate::ui::store_view::StoreTab::NameColor, tok, ctx);
+                            }
+                            url if url.starts_with("http") => {
+                                crate::ui::external_link::request(url);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             });
@@ -290,9 +343,28 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 #[derive(Clone, Copy)]
 enum NavIcon {
     Square,
-    Pro,
+    Pro(crate::net::protocol::VerifiedTone),
+    Gift,
     Palette,
+    Shop,
     Discord,
+}
+
+/// `useProOffer` do site: vende o plano que a pessoa ainda nao tem (Pro azul, Pro Max dourado,
+/// Pro Ultra rubi); quem ja tem o Ultra (ou o Max, sem o Ultra a venda) ve "Presentear Pro".
+fn pro_offer(app: &GoLiveLiteApp) -> (&'static str, NavIcon) {
+    use crate::net::protocol::VerifiedTone;
+    let flags = app.logged_account.as_ref().map(|a| a.flags.as_slice()).unwrap_or(&[]);
+    let has = |f: &str| flags.iter().any(|x| x == f);
+    if has("PRO_ULTRA") {
+        ("Presentear Pro", NavIcon::Gift)
+    } else if has("PRO_MAX") {
+        ("Pro Ultra", NavIcon::Pro(VerifiedTone::Ruby))
+    } else if has("PRO") {
+        ("Pro Max", NavIcon::Pro(VerifiedTone::Gold))
+    } else {
+        ("Pro", NavIcon::Pro(VerifiedTone::Blue))
+    }
 }
 
 // --- Pilulas acima do cartao -----------------------------------------------------------------
@@ -366,32 +438,40 @@ fn render_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32) {
             ui.add(egui::Label::new(RichText::new("Transmitir tela online em grupo, grátis").size(24.0).semibold().color(Z50)).wrap());
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new("Compartilhe sua tela com quem estiver na mesma sala, sem cadastro.").size(14.0).color(Z400)).wrap());
-            ui.add_space(12.0);
-
-            // `mt-3`: Ver salas publicas / Ver mapa de salas (borda azul)
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for (label, url, globe) in [
-                    ("Ver salas públicas", "https://golive.nemtudo.me/rooms", true),
-                    ("Ver mapa de salas", "https://golive.nemtudo.me/worldmap", false),
-                ] {
-                    let tw = ui.fonts(|f| f.layout_no_wrap(label.into(), semibold(14.0), SKY_300).size().x);
-                    let (r, resp) = ui.allocate_exact_size(vec2(14.0 + 16.0 + 6.0 + tw + 14.0, 38.0), Sense::click());
-                    let hov = resp.hovered();
-                    let p = ui.painter();
-                    p.rect(r, Rounding::same(8.0), if hov { SKY_900 } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if hov { SKY_600 } else { SKY_700 }));
-                    let ic = pos2(r.left() + 14.0 + 8.0, r.center().y);
-                    if globe {
-                        icons::paint_globe(p, ic, 15.0, SKY_300);
-                    } else {
-                        svg_icon::paint(p, "md_outline_map", svg_icon::MD_OUTLINE_MAP, ic, 16.0, SKY_300);
+            // Ver salas publicas / Ver mapa de salas: apenas com a modificacao Paginas do Go Live
+            #[cfg(feature = "mod_paginas_golive")]
+            if app.has_modification(crate::config::MOD_PAGINAS_GOLIVE) {
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for (label, target_tab, globe) in [
+                        ("Ver salas públicas", crate::ui::pages_view::PagesTab::Rooms, true),
+                        ("Ver mapa de salas", crate::ui::pages_view::PagesTab::WorldMap, false),
+                        ("Chamados", crate::ui::pages_view::PagesTab::Chamados, false),
+                        ("Diretório de Bots", crate::ui::pages_view::PagesTab::Bots, false),
+                    ] {
+                        let tw = ui.fonts(|f| f.layout_no_wrap(label.into(), semibold(14.0), SKY_300).size().x);
+                        let (r, resp) = ui.allocate_exact_size(vec2(14.0 + 16.0 + 6.0 + tw + 14.0, 38.0), Sense::click());
+                        let hov = resp.hovered();
+                        let p = ui.painter();
+                        p.rect(r, Rounding::same(8.0), if hov { SKY_900 } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if hov { SKY_600 } else { SKY_700 }));
+                        let ic = pos2(r.left() + 14.0 + 8.0, r.center().y);
+                        if globe {
+                            icons::paint_globe(p, ic, 15.0, SKY_300);
+                        } else {
+                            svg_icon::paint(p, "md_outline_map", svg_icon::MD_OUTLINE_MAP, ic, 16.0, SKY_300);
+                        }
+                        p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, semibold(14.0), SKY_300);
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            let tok = app.config.account_token.clone();
+                            let pg = app
+                                .pages_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::pages_view::PagesState::new()));
+                            pg.open_with_tab(target_tab, tok, ui.ctx());
+                        }
                     }
-                    p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, semibold(14.0), SKY_300);
-                    if resp.on_hover_text(url).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        crate::ui::external_link::request(url);
-                    }
-                }
-            });
+                });
+            }
             ui.add_space(32.0); // mt-8
 
             if has_chosen_name(app) {
@@ -446,7 +526,7 @@ fn render_landing(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32) {
             app.show_login_box = true;
         }
         if secondary(ui, half, "Criar conta").clicked() {
-            crate::ui::external_link::request("https://golive.nemtudo.me/login");
+            app.open_signup();
         }
     });
 }
@@ -634,15 +714,45 @@ fn render_friends_panel(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32, min_
     if app.amigos.is_none() {
         app.start_amigos();
     }
-    let (friends, incoming) = app
+    let (mut friends, incoming) = app
         .amigos
         .as_ref()
         .and_then(|s| s.graph.as_ref())
         .map(|g| (Some(g.friends.clone()), g.incoming.len()))
         .unwrap_or((None, 0));
+    let presence_map = app
+        .amigos
+        .as_ref()
+        .map(|s| s.presence.clone())
+        .unwrap_or_default();
+    if let Some(ref mut list) = friends {
+        list.sort_by(|a, b| {
+            let rank = |id: &str| -> (u8, String) {
+                let st = presence_map.get(id);
+                let r = match st {
+                    Some((_, Some(_))) => 0,
+                    Some((s, None)) if s == "online" => 1,
+                    Some((s, None)) if s == "away" || s == "background" => 2,
+                    _ => 3,
+                };
+                (r, id.to_string())
+            };
+            let ra = rank(&a.id);
+            let rb = rank(&b.id);
+            ra.0.cmp(&rb.0).then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+        });
+    }
+    let can_dm = crate::ui::friends_view::can_message(app);
     let mut open_page = false;
     let mut open_add = false;
     let mut open_profile: Option<String> = None;
+    let mut open_dm: Option<(String, String)> = None;
+    let mut start_call_for: Option<(String, String)> = None;
+    let mut join_room: Option<String> = None;
     // `rounded-2xl border border-white/10 bg-zinc-950 p-5 shadow-sm`
     egui::Frame::none()
         .fill(Z950)
@@ -704,26 +814,128 @@ fn render_friends_panel(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32, min_
                 Some(list) => {
                     egui::ScrollArea::vertical().max_height(26.0 * 16.0).show(ui, |ui| {
                         for u in &list {
-                            // `rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2`, avatar 32
-                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-                            ui.painter().rect(r, Rounding::same(8.0), if resp.hovered() { Z900 } else { Z950 }, Stroke::new(1.0_f32, Z800));
-                            let av = Rect::from_min_size(pos2(r.left() + 10.0, r.center().y - 16.0), vec2(32.0, 32.0));
-                            if let Some(t) = app.resolve_and_load_avatar(u.avatar_url.as_deref()) {
-                                icons::paint_circular_avatar(ui.painter(), av, t, Stroke::NONE);
-                            }
-                            let color = crate::net::protocol::resolve_name_color_rgb(u.name_color.as_deref())
-                                .map_or(Z100, |[r, g, b]| Color32::from_rgb(r, g, b));
-                            let name_g = ui.fonts(|f| f.layout_no_wrap(u.display_name.clone(), semibold(14.0), color));
-                            let nx = av.right() + 10.0;
-                            let name_w = name_g.size().x;
-                            ui.painter().galley(pos2(nx, r.top() + 8.0), name_g, color);
-                            if let Some(tone) = verified_badge_tone(&u.flags) {
-                                icons::paint_verified_seal(ui.painter(), pos2(nx + name_w + 9.0, r.top() + 17.0), 5.4, tone);
-                            }
-                            ui.painter().text(pos2(nx, r.top() + 28.0), Align2::LEFT_TOP, format!("@{}", u.username), FontId::proportional(12.0), Z400);
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                open_profile = Some(u.id.clone());
-                            }
+                            let pres = presence_map.get(&u.id);
+                            let (is_sq, deco_url) = icons::parse_avatar_fragments(u.avatar_url.as_deref());
+                            let av_tex = app.resolve_and_load_avatar(u.avatar_url.as_deref());
+                            #[cfg(feature = "mod_loja")]
+                            let deco_tex = if app.has_modification(crate::config::MOD_LOJA) {
+                                deco_url.as_deref().and_then(|du| app.resolve_and_load_image(du, 96))
+                            } else {
+                                None
+                            };
+                            #[cfg(not(feature = "mod_loja"))]
+                            let deco_tex = {
+                                let _ = deco_url;
+                                None
+                            };
+                            egui::Frame::none()
+                                .fill(Z950)
+                                .stroke(Stroke::new(1.0_f32, Z800))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 22.0).max(80.0));
+                                    ui.horizontal(|ui| {
+                                        let (av, av_resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                                        if let Some(t) = av_tex {
+                                            icons::paint_avatar_shaped_and_decorated(ui.painter(), av, t, is_sq, deco_tex, Stroke::NONE);
+                                        } else {
+                                            ui.painter().circle_filled(av.center(), 16.0, Z800);
+                                            let ini = u.display_name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                                            ui.painter().text(av.center(), Align2::CENTER_CENTER, ini, semibold(12.0), Z300);
+                                        }
+                                        if let Some((ref st, _)) = pres {
+                                            if let Some(dot_col) = crate::ui::friends_view::presence_color(st) {
+                                                let dc = pos2(av.right() - 3.0, av.bottom() - 3.0);
+                                                ui.painter().circle_filled(dc, 5.2, Z950);
+                                                ui.painter().circle_filled(dc, 3.8, dot_col);
+                                            }
+                                        }
+                                        if av_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            open_profile = Some(u.id.clone());
+                                        }
+
+                                        let btn_reserve = if can_dm { 60.0 } else { 0.0 };
+                                        let text_w = (ui.available_width() - btn_reserve).max(60.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(text_w);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let (job, _) = icons::styled_name_layout_job(
+                                                    &u.display_name,
+                                                    semibold(13.5),
+                                                    u.name_color.as_deref(),
+                                                    Z100,
+                                                );
+                                                let nr = ui.add(
+                                                    egui::Label::new(job)
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                );
+                                                if nr.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    open_profile = Some(u.id.clone());
+                                                }
+                                                if let Some(tone) = verified_badge_tone(&u.flags) {
+                                                    let (sr, _) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+                                                    icons::paint_verified_seal(ui.painter(), sr.center(), 5.0, tone);
+                                                }
+                                            });
+                                            if let Some((ref state, Some(ref room_handle))) = pres {
+                                                let lbl = format!("{} • Na sala {room_handle}", crate::ui::friends_view::presence_label(state));
+                                                let rr = ui.add(
+                                                    egui::Label::new(RichText::new(lbl).size(11.5).color(EMERALD_400).underline())
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                );
+                                                if rr.on_hover_text("Entrar na sala").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    join_room = Some(room_handle.clone());
+                                                }
+                                            } else if let Some((ref state, None)) = pres.filter(|(s, _)| crate::ui::friends_view::presence_color(s).is_some()) {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} • @{}",
+                                                        crate::ui::friends_view::presence_label(state),
+                                                        u.username
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(Z400),
+                                                );
+                                            } else {
+                                                ui.label(RichText::new(format!("@{}", u.username)).size(11.5).color(Z400));
+                                            }
+                                        });
+
+                                        if can_dm {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let (cr, cresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                                ui.painter().rect(
+                                                    cr,
+                                                    Rounding::same(6.0),
+                                                    if cresp.hovered() { Color32::from_rgba_unmultiplied(6, 78, 59, 130) } else { Color32::TRANSPARENT },
+                                                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 90)),
+                                                );
+                                                svg_icon::paint(ui.painter(), "md_call", svg_icon::MD_CALL, cr.center(), 14.0, EMERALD_400);
+                                                if cresp.on_hover_text("Ligar").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    start_call_for = Some((u.id.clone(), u.display_name.clone()));
+                                                }
+
+                                                let (mr, mresp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                                ui.painter().rect(
+                                                    mr,
+                                                    Rounding::same(6.0),
+                                                    if mresp.hovered() { Z900 } else { Color32::TRANSPARENT },
+                                                    Stroke::new(1.0_f32, Z700),
+                                                );
+                                                svg_icon::paint(ui.painter(), "md_chat_bubble", svg_icon::MD_CHAT_BUBBLE_OUTLINE, mr.center(), 14.0, Z300);
+                                                if mresp.on_hover_text("Mensagem").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    open_dm = Some((u.id.clone(), u.display_name.clone()));
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
                             ui.add_space(6.0);
                         }
                     });
@@ -738,6 +950,15 @@ fn render_friends_panel(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32, min_
             st.add_open = true;
         }
     }
+    if let Some(rm) = join_room {
+        app.join_room_handle(rm);
+    }
+    if let Some((id, name)) = open_dm {
+        crate::ui::friends_view::open_direct_message(app, &id, &name);
+    }
+    if let Some((id, name)) = start_call_for {
+        crate::ui::friends_view::start_call(app, &id, &name);
+    }
     #[cfg(feature = "mod_perfil")]
     if let Some(id) = open_profile {
         app.open_profile_account(id);
@@ -749,10 +970,12 @@ fn render_friends_panel(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32, min_
 // --- Rodape (SocialLinks + links + Square Cloud) ---------------------------------------------
 
 fn render_footer(ui: &mut egui::Ui) {
-    let links: [(&str, &str, fn(&egui::Painter, egui::Pos2, f32, Color32)); 3] = [
+    // Os tres do site + o Instagram de quem faz o Go Live - Lite (so existe aqui, nao no site).
+    let links: [(&str, &str, fn(&egui::Painter, egui::Pos2, f32, Color32)); 4] = [
         ("discord.gg/nemtudo", "https://discord.gg/nemtudo", icons::paint_discord),
         ("@NemTudo_", "https://x.com/NemTudo_", icons::paint_x_twitter),
         ("@onemtudo", "https://instagram.com/onemtudo", icons::paint_instagram),
+        ("@tiagonl.bat", "https://www.instagram.com/tiagonl.bat", icons::paint_instagram),
     ];
     // `mt-6 flex justify-center gap-2`; pilulas `rounded-full border border-zinc-700 px-3.5 py-1.5 text-sm`
     let sizes: Vec<f32> = links

@@ -20,6 +20,18 @@ pub type ChatToolsRef<'a> = &'a mut RoomToolsState;
 #[cfg(not(feature = "mod_ferramentas"))]
 pub type ChatToolsRef<'a> = &'a mut ();
 
+#[cfg(feature = "mod_chat_avancado")]
+pub struct ChatAdvPanelInput<'a> {
+    pub state: &'a mut crate::ui::chat_adv_view::ChatAdvState,
+    pub image_textures: &'a std::collections::HashMap<String, (egui::TextureId, Vec2)>,
+    pub custom_emojis: &'a std::collections::HashMap<String, egui::TextureId>,
+    pub can_gif: bool,
+    pub can_image: bool,
+    pub can_custom_emoji: bool,
+}
+#[cfg(not(feature = "mod_chat_avancado"))]
+pub type ChatAdvPanelInput<'a> = ();
+
 #[derive(Default)]
 pub struct ChatPanelAction {
     pub send_text: Option<String>,
@@ -34,6 +46,18 @@ pub struct ChatPanelAction {
     pub create_poll: Option<(String, Vec<String>, bool)>,
     #[cfg(feature = "mod_ferramentas")]
     pub tool_cmds: Vec<serde_json::Value>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub send_gif: Option<(String, Option<ChatReplyTo>)>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub pick_files: bool,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub send_media: Option<(String, Option<ChatReplyTo>)>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub open_view_once: Option<(String, String)>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub fetch_view_once: Vec<String>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub open_lightbox: Option<String>,
 }
 
 pub fn render_chat_panel(
@@ -49,10 +73,14 @@ pub fn render_chat_panel(
     self_user_id: Option<&str>,
     is_manager: bool,
     can_create_tools: bool,
+    can_chat: bool,
+    mut chat_adv: Option<ChatAdvPanelInput<'_>>,
 ) -> ChatPanelAction {
     let mut act = ChatPanelAction::default();
     #[cfg(not(feature = "mod_ferramentas"))]
     let _ = (&mut tools, self_user_id, is_manager, can_create_tools);
+    #[cfg(not(feature = "mod_chat_avancado"))]
+    let _ = &mut chat_adv;
 
     egui::Frame::none()
         .fill(BG_SURFACE)
@@ -74,6 +102,53 @@ pub fn render_chat_panel(
                                 .color(Color32::from_rgb(252, 165, 165)),
                         );
                     });
+                ui.add_space(4.0);
+            }
+
+            #[cfg(feature = "mod_chat_avancado")]
+            let mut search_bar_h = 0.0_f32;
+            #[cfg(not(feature = "mod_chat_avancado"))]
+            let search_bar_h = 0.0_f32;
+
+            #[cfg(feature = "mod_chat_avancado")]
+            if let Some(ref mut ca) = chat_adv {
+                ui.horizontal(|ui| {
+                    if !ca.state.search_open {
+                        ui.label(
+                            RichText::new(format!("Mensagens ({})", messages.len()))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let sr = icons::icon_button(
+                                ui,
+                                Vec2::splat(24.0),
+                                Color32::TRANSPARENT,
+                                Stroke::NONE,
+                                Rounding::same(6.0),
+                                "Buscar no historico do chat",
+                                |p, c, col| icons::paint_zoom(p, c, 12.5, col),
+                                TEXT_MUTED,
+                            );
+                            if sr.clicked() {
+                                ca.state.search_open = true;
+                            }
+                        });
+                        search_bar_h = 26.0;
+                    } else {
+                        let w = (ui.available_width() - 30.0).max(80.0);
+                        ui.add_sized(
+                            Vec2::new(w, 24.0),
+                            egui::TextEdit::singleline(&mut ca.state.search_query)
+                                .hint_text("Buscar no historico..."),
+                        );
+                        if ui.small_button("×").on_hover_text("Fechar busca").clicked() {
+                            ca.state.search_open = false;
+                            ca.state.search_query.clear();
+                        }
+                        search_bar_h = 28.0;
+                    }
+                });
                 ui.add_space(4.0);
             }
 
@@ -222,6 +297,15 @@ pub fn render_chat_panel(
                                                     .clicked()
                                             {
                                                 act.tool_cmds.push(cmd_task_clear_done(&tid));
+                                            }
+                                            if ui
+                                                .small_button("Abrir painel")
+                                                .on_hover_text("Abrir painel completo de Tarefas")
+                                                .clicked()
+                                            {
+                                                st.panel_open = true;
+                                                st.active_tool_id = Some(tid.clone());
+                                                st.chat_tasks_open = false;
                                             }
                                         },
                                     );
@@ -393,15 +477,69 @@ pub fn render_chat_panel(
             let poll_creator_open = tools.as_ref().is_some_and(|st| st.chat_poll_open);
             #[cfg(not(feature = "mod_ferramentas"))]
             let poll_creator_open = false;
+            #[cfg(feature = "mod_chat_avancado")]
+            let adv_extra_h = chat_adv.as_ref().map_or(0.0, |ca| {
+                let mut h = 0.0;
+                if ca.state.gif_picker_open {
+                    h += 210.0;
+                }
+                if ca.state.emoji_picker_open {
+                    h += 195.0;
+                }
+                if !ca.state.pending_files.is_empty()
+                    || ca.state.upload_error.is_some()
+                    || ca.state.upload_status.is_some()
+                {
+                    h += (ca.state.pending_files.len() as f32 * 24.0 + 30.0).min(156.0);
+                }
+                h
+            });
+            #[cfg(not(feature = "mod_chat_avancado"))]
+            let adv_extra_h = 0.0_f32;
             let input_reserve = 48.0
                 + if reply_target.is_some() { 28.0 } else { 0.0 }
-                + if poll_creator_open { 188.0 } else { 0.0 };
-            let _ = inline_tasks_h;
+                + if poll_creator_open { 188.0 } else { 0.0 }
+                + adv_extra_h;
+            let _ = (inline_tasks_h, search_bar_h);
             let scroll_h = (ui.available_height() - input_reserve).max(90.0);
+
+            #[cfg(feature = "mod_chat_avancado")]
+            let active_query = chat_adv
+                .as_ref()
+                .filter(|ca| ca.state.search_open)
+                .map(|ca| ca.state.search_query.trim().to_ascii_lowercase())
+                .filter(|q| !q.is_empty());
+            #[cfg(not(feature = "mod_chat_avancado"))]
+            let active_query: Option<String> = None;
+
+            let visible_messages: Vec<&ChatMessage> = if let Some(ref q) = active_query {
+                messages
+                    .iter()
+                    .filter(|m| {
+                        m.text.to_ascii_lowercase().contains(q)
+                            || m.name.to_ascii_lowercase().contains(q)
+                            || m.attachments.as_ref().is_some_and(|atts| {
+                                atts.iter().any(|a| a.name.to_ascii_lowercase().contains(q))
+                            })
+                    })
+                    .collect()
+            } else {
+                messages.iter().collect()
+            };
+
+            #[cfg(feature = "mod_chat_avancado")]
+            if let Some(ref q) = active_query {
+                ui.label(
+                    RichText::new(format!("{} resultado(s) para \"{}\"", visible_messages.len(), q))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(2.0);
+            }
 
             egui::ScrollArea::vertical()
                 .max_height(scroll_h)
-                .stick_to_bottom(true)
+                .stick_to_bottom(active_query.is_none())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     #[cfg(feature = "mod_ferramentas")]
@@ -410,19 +548,23 @@ pub fn render_chat_panel(
                         .is_some_and(|st| st.tools.iter().any(|t| matches!(t.payload, ToolPayload::Poll { .. })));
                     #[cfg(not(feature = "mod_ferramentas"))]
                     let has_polls = false;
-                    if messages.is_empty() && !has_polls {
+                    if visible_messages.is_empty() && !has_polls {
                         let center_pad = ((scroll_h - 24.0) * 0.45).max(16.0);
                         ui.add_space(center_pad);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("Nenhuma mensagem ainda.")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
+                                RichText::new(if active_query.is_some() {
+                                    "Nenhuma mensagem encontrada."
+                                } else {
+                                    "Nenhuma mensagem ainda."
+                                })
+                                .size(12.0)
+                                .color(TEXT_MUTED),
                             );
                         });
                     }
 
-                    for m in messages {
+                    for m in visible_messages {
                         let is_mine = self_id.is_some() && self_id == Some(m.from.as_str());
                         ui.add_space(4.0);
                         egui::Frame::none()
@@ -504,31 +646,200 @@ pub fn render_chat_panel(
                                 });
 
                                 if !m.text.is_empty() {
-                                    ui.label(
-                                        RichText::new(&m.text)
-                                            .size(12.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
+                                    // O markdown do site (`Markdown compact`)
+                                    let mut md_style = crate::ui::chat_markdown::MdStyle::chat(12.5, TEXT_PRIMARY);
+                                    md_style.compact = true;
+                                    let w = ui.available_width().max(40.0);
+                                    #[cfg(feature = "mod_chat_avancado")]
+                                    let emojis_map = chat_adv.as_ref().map(|ca| ca.custom_emojis);
+                                    #[cfg(not(feature = "mod_chat_avancado"))]
+                                    let emojis_map = None;
+                                    if let Some(url) = crate::ui::chat_markdown::show(ui, &m.text, &md_style, w, emojis_map, None) {
+                                        crate::ui::external_link::request(&url);
+                                    }
                                 }
                                 if m.kind.as_deref() == Some("gif") {
                                     if let Some(ref url) = m.url {
-                                        ui.label(
-                                            RichText::new(format!("[GIF] {}", url))
-                                                .size(11.0)
-                                                .color(TEXT_SECONDARY),
-                                        );
+                                        #[cfg(feature = "mod_chat_avancado")]
+                                        let handled = if let Some(ref mut ca) = chat_adv {
+                                            ca.state.request_gif_anim(url, ui.ctx());
+                                            if let Some((tid, tsz)) = ca
+                                                .state
+                                                .current_gif_frame(url, ui.ctx())
+                                                .or_else(|| ca.image_textures.get(url).copied())
+                                            {
+                                                let max_w = (ui.available_width() - 6.0).clamp(80.0, 230.0);
+                                                let tsz = tsz.max(Vec2::splat(1.0));
+                                                let scale = (max_w / tsz.x).min(155.0 / tsz.y).min(1.0);
+                                                let draw_sz = tsz * scale;
+                                                let (r, resp) = ui.allocate_exact_size(draw_sz, Sense::click());
+                                                ui.painter().image(
+                                                    tid,
+                                                    r,
+                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                    act.open_lightbox = Some(url.clone());
+                                                }
+                                            } else {
+                                                ui.label(RichText::new("[GIF carregando...]").size(11.0).color(TEXT_MUTED));
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        #[cfg(not(feature = "mod_chat_avancado"))]
+                                        let handled = false;
+                                        if !handled {
+                                            ui.label(
+                                                RichText::new(format!("[GIF] {}", url))
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
                                     }
                                 }
                                 if let Some(ref imgs) = m.images {
                                     if !imgs.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "[{} imagem(ns) anexada(s)]",
-                                                imgs.len()
-                                            ))
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                        );
+                                        #[cfg(feature = "mod_chat_avancado")]
+                                        let handled = if let Some(ref ca) = chat_adv {
+                                            let max_w = if imgs.len() == 1 {
+                                                (ui.available_width() - 6.0).clamp(80.0, 230.0)
+                                            } else {
+                                                112.0
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                for url in imgs {
+                                                    if let Some(&(tid, tsz)) = ca.image_textures.get(url) {
+                                                        let tsz = tsz.max(Vec2::splat(1.0));
+                                                        let scale = (max_w / tsz.x).min(150.0 / tsz.y).min(1.0);
+                                                        let draw_sz = tsz * scale;
+                                                        let (r, resp) = ui.allocate_exact_size(draw_sz, Sense::click());
+                                                        ui.painter().image(
+                                                            tid,
+                                                            r,
+                                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                            Color32::WHITE,
+                                                        );
+                                                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                            act.open_lightbox = Some(url.clone());
+                                                        }
+                                                    } else {
+                                                        let lbl = ui.add(
+                                                            egui::Button::new(RichText::new("🖼 Carregando...").size(11.0).color(TEXT_SECONDARY))
+                                                                .fill(BG_SURFACE),
+                                                        );
+                                                        if lbl.clicked() {
+                                                            act.open_lightbox = Some(url.clone());
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        #[cfg(not(feature = "mod_chat_avancado"))]
+                                        let handled = false;
+                                        if !handled {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{} imagem(ns) anexada(s)]",
+                                                    imgs.len()
+                                                ))
+                                                .size(11.0)
+                                                .color(TEXT_SECONDARY),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(ref atts) = m.attachments {
+                                    if !atts.is_empty() {
+                                        #[cfg(feature = "mod_chat_avancado")]
+                                        let handled = if let Some(ref ca) = chat_adv {
+                                            for att in atts {
+                                                ui.add_space(2.0);
+                                                if let Some(ref vo_id) = att.view_once {
+                                                    if !ca.state.vo_statuses.contains_key(vo_id)
+                                                        && !ca.state.vo_fetching.contains(vo_id)
+                                                    {
+                                                        act.fetch_view_once.push(vo_id.clone());
+                                                    }
+                                                    let st_opt = ca.state.vo_statuses.get(vo_id);
+                                                    let what = if att.mime_type == "image/gif" {
+                                                        "GIF unico (1x)"
+                                                    } else if att.mime_type.starts_with("image/") {
+                                                        "Foto unica (1x)"
+                                                    } else if att.kind == "video" {
+                                                        "Video unico (1x)"
+                                                    } else {
+                                                        "Audio unico (1x)"
+                                                    };
+                                                    let (detail, clickable, tint) = match st_opt {
+                                                        None => ("Verificando...".to_string(), false, TEXT_MUTED),
+                                                        Some(s) if s.mine => (format!("Enviado por voce • {} visualizacao(oes)", s.views), false, TEXT_MUTED),
+                                                        Some(s) if s.viewed_by_me => ("Ja visualizado".to_string(), false, TEXT_MUTED),
+                                                        Some(s) if !s.available => ("Expirado".to_string(), false, TEXT_MUTED),
+                                                        Some(_) => ("Clique para abrir (1x)".to_string(), true, Color32::WHITE),
+                                                    };
+                                                    let btn = egui::Frame::none()
+                                                        .fill(if clickable { BLUE.linear_multiply(0.28) } else { BG_SURFACE })
+                                                        .stroke(Stroke::new(1.0_f32, if clickable { BLUE } else { BORDER_SUBTLE }))
+                                                        .rounding(Rounding::same(8.0))
+                                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(RichText::new(what).size(11.5).semibold().color(tint));
+                                                                ui.label(RichText::new(format!("• {}", detail)).size(10.5).color(TEXT_SECONDARY));
+                                                            });
+                                                        });
+                                                    if clickable {
+                                                        let r = ui.interact(btn.response.rect, ui.id().with(("vo_card", vo_id)), Sense::click())
+                                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                                        if r.clicked() {
+                                                            act.open_view_once = Some((vo_id.clone(), what.to_string()));
+                                                        }
+                                                    }
+                                                } else {
+                                                    let ext = crate::net::chat_adv::file_extension_upper(&att.name);
+                                                    let size_s = crate::net::chat_adv::format_bytes_pt(att.size);
+                                                    egui::Frame::none()
+                                                        .fill(BG_SURFACE)
+                                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                        .rounding(Rounding::same(8.0))
+                                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                if !ext.is_empty() {
+                                                                    ui.label(RichText::new(ext).size(10.0).semibold().color(BLUE_LIGHT));
+                                                                }
+                                                                ui.add(egui::Label::new(RichText::new(&att.name).size(11.5).color(TEXT_PRIMARY)).truncate());
+                                                                if att.size > 0 {
+                                                                    ui.label(RichText::new(size_s).size(10.0).color(TEXT_MUTED));
+                                                                }
+                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                    if ui.small_button("Abrir").clicked() {
+                                                                        crate::ui::external_link::request(&att.url);
+                                                                    }
+                                                                });
+                                                            });
+                                                        });
+                                                }
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        #[cfg(not(feature = "mod_chat_avancado"))]
+                                        let handled = false;
+                                        if !handled {
+                                            ui.label(
+                                                RichText::new(format!("[{} arquivo(s) anexado(s)]", atts.len()))
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -546,6 +857,8 @@ pub fn render_chat_panel(
                                 ref counts,
                                 total_voters,
                                 ref mine,
+                                anonymous,
+                                ends_at,
                             } = tool.payload
                             else {
                                 continue;
@@ -578,10 +891,32 @@ pub fn render_chat_panel(
                                         );
                                         if multi && !closed {
                                             ui.label(
-                                                RichText::new("• Multipla escolha")
+                                                RichText::new("• Múltipla escolha")
                                                     .size(9.5)
                                                     .color(TEXT_MUTED),
                                             );
+                                        }
+                                        if anonymous {
+                                            ui.label(
+                                                RichText::new("• Anônima")
+                                                    .size(9.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        if let Some(end_ms) = ends_at.filter(|_| !closed) {
+                                            let now_ms = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_millis() as u64)
+                                                .unwrap_or(0);
+                                            if end_ms > now_ms {
+                                                let rem = (end_ms - now_ms) / 1000;
+                                                ui.label(
+                                                    RichText::new(format!("• {}s", rem))
+                                                        .size(9.5)
+                                                        .color(GOLD),
+                                                );
+                                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                            }
                                         }
                                         if can_close {
                                             ui.with_layout(
@@ -752,7 +1087,7 @@ pub fn render_chat_panel(
                             }
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut st.chat_poll_multi, "Multipla");
-                                if st.chat_poll_options.len() < 6 && ui.small_button("+ Opcao").clicked() {
+                                if st.chat_poll_options.len() < 10 && ui.small_button("+ Opcao").clicked() {
                                     st.chat_poll_options.push(String::new());
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -822,6 +1157,355 @@ pub fn render_chat_panel(
                 ui.add_space(3.0);
             }
 
+            #[cfg(feature = "mod_chat_avancado")]
+            if let Some(ref mut ca) = chat_adv {
+                if ca.state.gif_picker_open {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 28.0).max(80.0);
+                                let q_resp = ui.add_sized(
+                                    Vec2::new(w, 24.0),
+                                    egui::TextEdit::singleline(&mut ca.state.gif_query)
+                                        .hint_text("Buscar GIFs (Giphy)..."),
+                                );
+                                if q_resp.changed() {
+                                    ca.state.gif_query_changed_at = Some(std::time::Instant::now());
+                                }
+                                if ui.small_button("×").clicked() {
+                                    ca.state.gif_picker_open = false;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if let Some(ref err) = ca.state.gif_error {
+                                ui.label(RichText::new(err).size(11.0).color(RED));
+                            } else if ca.state.gif_loading && ca.state.gif_results.is_empty() {
+                                ui.label(RichText::new("Buscando GIFs...").size(11.5).color(TEXT_MUTED));
+                            } else {
+                                let cell_w = ((ui.available_width() - 16.0) / 3.0).clamp(58.0, 96.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("gif_picker_grid")
+                                    .max_height(155.0)
+                                    .show(ui, |ui| {
+                                        let mut picked_url: Option<String> = None;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                            for gif in &ca.state.gif_results {
+                                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(cell_w), Sense::click());
+                                                ui.painter().rect_filled(r, Rounding::same(6.0), BG_SURFACE);
+                                                if let Some(&(tid, _)) = ca.image_textures.get(&gif.preview_url) {
+                                                    ui.painter().image(
+                                                        tid,
+                                                        r,
+                                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                        Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.painter().text(
+                                                        r.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "GIF",
+                                                        egui::FontId::proportional(10.5),
+                                                        TEXT_MUTED,
+                                                    );
+                                                }
+                                                if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&gif.title).clicked() {
+                                                    picked_url = Some(gif.url.clone());
+                                                }
+                                            }
+                                        });
+                                        if let Some(url) = picked_url {
+                                            act.send_gif = Some((url, reply_target.clone()));
+                                            ca.state.gif_picker_open = false;
+                                        }
+                                    });
+                            }
+                        });
+                } else if ca.state.emoji_picker_open {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(!ca.state.emoji_tab_unicode, RichText::new("Customizados").size(11.0).semibold()).clicked() {
+                                    ca.state.emoji_tab_unicode = false;
+                                }
+                                if ui.selectable_label(ca.state.emoji_tab_unicode, RichText::new("Padrão").size(11.0).semibold()).clicked() {
+                                    ca.state.emoji_tab_unicode = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        ca.state.emoji_picker_open = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.add_sized(
+                                Vec2::new(ui.available_width(), 24.0),
+                                egui::TextEdit::singleline(&mut ca.state.emoji_query)
+                                    .hint_text("Filtrar emojis..."),
+                            );
+                            ui.add_space(4.0);
+                            let q = ca.state.emoji_query.trim().to_ascii_lowercase();
+                            let mut insert_tok: Option<String> = None;
+                            if ca.state.emoji_tab_unicode {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("unicode_emoji_picker")
+                                    .max_height(145.0)
+                                    .show(ui, |ui| {
+                                        for (grp, items) in crate::ui::chat_adv_view::UNICODE_EMOJI_GROUPS {
+                                            let matching: Vec<_> = items
+                                                .iter()
+                                                .filter(|(code, _)| q.is_empty() || code.contains(&q))
+                                                .collect();
+                                            if matching.is_empty() {
+                                                continue;
+                                            }
+                                            ui.label(RichText::new(*grp).size(10.5).semibold().color(TEXT_MUTED));
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                                for (code, ch) in matching {
+                                                    if ui.add_sized(Vec2::splat(26.0), egui::Button::new(RichText::new(*ch).size(16.0)).fill(Color32::TRANSPARENT))
+                                                        .on_hover_text(format!(":{code}:"))
+                                                        .clicked()
+                                                    {
+                                                        insert_tok = Some((*ch).to_string());
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                        }
+                                    });
+                            } else if ca.state.emoji_loading && ca.state.emoji_set.is_none() {
+                                ui.label(RichText::new("Carregando emojis...").size(11.5).color(TEXT_MUTED));
+                            } else if let Some(ref set) = ca.state.emoji_set {
+                                if !set.can_custom {
+                                    ui.label(RichText::new("Emojis personalizados desativados nesta sala. Veja a aba Padrão.").size(11.0).color(TEXT_MUTED));
+                                } else if set.sources.is_empty() {
+                                    ui.label(RichText::new("Nenhum emoji personalizado disponivel.").size(11.0).color(TEXT_MUTED));
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("custom_emoji_picker")
+                                        .max_height(145.0)
+                                        .show(ui, |ui| {
+                                            for src in &set.sources {
+                                                let matching: Vec<_> = src
+                                                    .emojis
+                                                    .iter()
+                                                    .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+                                                    .collect();
+                                                if matching.is_empty() {
+                                                    continue;
+                                                }
+                                                ui.label(RichText::new(&src.name).size(10.5).semibold().color(TEXT_MUTED));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                                    for em in matching {
+                                                        let sense = if em.usable { Sense::click() } else { Sense::hover() };
+                                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+                                                        if resp.hovered() && em.usable {
+                                                            ui.painter().rect_filled(r, Rounding::same(6.0), BORDER_SUBTLE);
+                                                        }
+                                                        if let Some(&tid) = ca.custom_emojis.get(&em.id) {
+                                                            ui.painter().image(
+                                                                tid,
+                                                                r.shrink(2.0),
+                                                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                                if em.usable { Color32::WHITE } else { Color32::from_white_alpha(90) },
+                                                            );
+                                                        } else {
+                                                            ui.painter().text(
+                                                                r.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                format!(":{}:", em.name.chars().take(3).collect::<String>()),
+                                                                egui::FontId::proportional(9.5),
+                                                                TEXT_MUTED,
+                                                            );
+                                                        }
+                                                        let tip = if em.usable {
+                                                            format!(":{}:", em.name)
+                                                        } else {
+                                                            format!(":{}: (indisponivel aqui)", em.name)
+                                                        };
+                                                        if resp.on_hover_text(tip).clicked() && em.usable {
+                                                            let prefix = if em.animated { "<a:" } else { "<:" };
+                                                            insert_tok = Some(format!("{}{}:{}>", prefix, em.name, em.id));
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(3.0);
+                                            }
+                                        });
+                                }
+                            } else {
+                                ui.label(RichText::new("Entre em uma conta para emojis customizados (ou use a aba Padrão).").size(11.0).color(TEXT_MUTED));
+                            }
+                            if let Some(tok) = insert_tok {
+                                if !draft.is_empty() && !draft.ends_with(' ') {
+                                    draft.push(' ');
+                                }
+                                draft.push_str(&tok);
+                                draft.push(' ');
+                                ca.state.emoji_picker_open = false;
+                            }
+                        });
+                }
+
+                if !ca.state.pending_files.is_empty()
+                    || ca.state.upload_error.is_some()
+                    || ca.state.upload_status.is_some()
+                {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            if let Some(ref err) = ca.state.upload_error {
+                                ui.label(RichText::new(err).size(11.0).color(RED));
+                            } else if let Some(ref st_msg) = ca.state.upload_status {
+                                ui.label(RichText::new(st_msg).size(11.0).color(BLUE_LIGHT));
+                            }
+                            let mut rm_idx: Option<usize> = None;
+                            for (idx, f) in ca.state.pending_files.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&f.name).size(11.0).color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(crate::net::chat_adv::format_bytes_pt(f.size))
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            rm_idx = Some(idx);
+                                        }
+                                        if crate::net::chat_adv::is_view_once_mime(&f.mime) {
+                                            if f.view_once {
+                                                let wm_btn = egui::Button::new(
+                                                    RichText::new("Marca").size(10.0).color(Color32::WHITE),
+                                                )
+                                                .fill(if f.watermark { EMERALD } else { BG_SURFACE });
+                                                if ui.add(wm_btn).on_hover_text("Desenhar nome do visualizador na midia 1x").clicked() {
+                                                    f.watermark = !f.watermark;
+                                                }
+                                            }
+                                            let vo_btn = egui::Button::new(
+                                                RichText::new("1x").size(10.0).color(Color32::WHITE),
+                                            )
+                                            .fill(if f.view_once { BLUE } else { BG_SURFACE });
+                                            if ui.add(vo_btn).on_hover_text("Alternar visualizacao unica (1x)").clicked() {
+                                                f.view_once = !f.view_once;
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some(i) = rm_idx {
+                                ca.state.pending_files.remove(i);
+                            }
+                        });
+                }
+            }
+
+            #[cfg(feature = "mod_chat_avancado")]
+            if let Some(ref ca) = chat_adv {
+                if let Some(colon_pos) = draft.rfind(':') {
+                    let prefix_ok = colon_pos == 0 || draft[..colon_pos].chars().last().is_some_and(|c| c.is_whitespace());
+                    let query = &draft[colon_pos + 1..];
+                    if prefix_ok && query.len() >= 2 && query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let q_low = query.to_ascii_lowercase();
+                        let mut matches: Vec<(String, String, Option<egui::TextureId>)> = Vec::new();
+                        if let Some(ref set) = ca.state.emoji_set {
+                            if set.can_custom {
+                                for src in &set.sources {
+                                    for em in &src.emojis {
+                                        if em.usable && em.name.to_ascii_lowercase().contains(&q_low) {
+                                            let pfx = if em.animated { "<a:" } else { "<:" };
+                                            matches.push((
+                                                format!(":{}:", em.name),
+                                                format!("{pfx}{}:{}> ", em.name, em.id),
+                                                ca.custom_emojis.get(&em.id).copied(),
+                                            ));
+                                            if matches.len() >= 8 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if matches.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if matches.len() < 8 {
+                            for (_, items) in crate::ui::chat_adv_view::UNICODE_EMOJI_GROUPS {
+                                for &(code, ch) in *items {
+                                    if code.contains(&q_low) {
+                                        matches.push((format!("{ch} :{code}:"), format!("{ch} "), None));
+                                        if matches.len() >= 8 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if matches.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        if !matches.is_empty() {
+                            ui.add_space(4.0);
+                            egui::Frame::none()
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                        let mut chosen_rep: Option<String> = None;
+                                        for (label, tok, tid_opt) in matches {
+                                            let btn = ui.horizontal(|ui| {
+                                                if let Some(tid) = tid_opt {
+                                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                                    ui.painter().image(
+                                                        tid,
+                                                        ir,
+                                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                                ui.small_button(RichText::new(&label).size(11.0).color(TEXT_PRIMARY)).clicked()
+                                            }).inner;
+                                            if btn {
+                                                chosen_rep = Some(tok);
+                                            }
+                                        }
+                                        if let Some(tok) = chosen_rep {
+                                            draft.replace_range(colon_pos.., &tok);
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                }
+            }
+
             // Composer do site (desk): rounded-[1rem] border-zinc-700 bg-zinc-900 p-1, botoes h-9.
             egui::Frame::none()
                 .fill(BG_ELEVATED)
@@ -835,39 +1519,70 @@ pub fn render_chat_panel(
                         #[cfg(feature = "mod_ferramentas")]
                         if let Some(ref mut st) = tools {
                             if can_create_tools {
-                                let plus_btn = icons::icon_button(
-                                    ui,
-                                    Vec2::splat(22.0),
-                                    if st.chat_poll_open {
-                                        EMERALD
-                                    } else {
-                                        Color32::from_rgb(42, 49, 60)
-                                    },
-                                    Stroke::NONE,
-                                    Rounding::same(11.0),
-                                    "Criar enquete no chat",
-                                    |p, c, col| icons::paint_plus(p, c, 10.0, col),
-                                    if st.chat_poll_open {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_SECONDARY
-                                    },
-                                );
+                                // Area da altura do campo (h-9) com o circulo de 26 px no
+                                // centro: assim o "+" fica alinhado com o texto, o GIF e o enviar.
+                                let (slot, plus_btn) =
+                                    ui.allocate_exact_size(Vec2::new(32.0, 36.0), Sense::click());
+                                let (fill, col) = if st.chat_poll_open {
+                                    (EMERALD, Color32::WHITE)
+                                } else if plus_btn.hovered() {
+                                    (Color32::from_rgb(58, 66, 78), TEXT_PRIMARY)
+                                } else {
+                                    (Color32::from_rgb(42, 49, 60), TEXT_SECONDARY)
+                                };
+                                ui.painter().circle_filled(slot.center(), 13.0, fill);
+                                icons::paint_plus(ui.painter(), slot.center(), 11.0, col);
+                                let plus_btn = plus_btn
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Criar enquete no chat");
                                 if plus_btn.clicked() {
                                     st.chat_poll_open = !st.chat_poll_open;
                                 }
                             }
                         }
 
-                        let right_reserve = 84.0; // GIF (h-9) + enviar (h-9 w-9)
-                        let edit_w = (ui.available_width() - right_reserve).max(60.0);
-                        let resp = ui.add_sized(
-                            Vec2::new(edit_w, 36.0),
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let (show_adv_btns, has_pending, can_gif_here, can_emoji_here, can_attach_here) =
+                            if let Some(ref mut ca) = chat_adv {
+                                let has_p = !ca.state.pending_files.is_empty();
+                                if ca.can_image {
+                                    let att_r = icons::icon_button(
+                                        ui,
+                                        Vec2::new(28.0, 36.0),
+                                        Color32::TRANSPARENT,
+                                        Stroke::NONE,
+                                        Rounding::same(10.0),
+                                        "Anexar imagens ou arquivos",
+                                        |p, c, col| icons::paint_paperclip(p, c, 15.0, col),
+                                        if has_p { BLUE_LIGHT } else { TEXT_SECONDARY },
+                                    );
+                                    if att_r.clicked() {
+                                        act.pick_files = true;
+                                    }
+                                }
+                                (true, has_p, ca.can_gif, ca.can_custom_emoji, ca.can_image)
+                            } else {
+                                (false, false, false, false, false)
+                            };
+                        #[cfg(not(feature = "mod_chat_avancado"))]
+                        let (show_adv_btns, has_pending, can_gif_here, can_emoji_here, can_attach_here) =
+                            (false, false, false, false, false);
+                        let _ = (can_gif_here, can_emoji_here, can_attach_here);
+
+                        let right_reserve = if show_adv_btns { 112.0 } else { 84.0 };
+                        let edit_w = (ui.available_width() - right_reserve).max(52.0);
+                        let resp = ui.add_enabled(
+                            can_chat,
                             egui::TextEdit::singleline(draft)
                                 .frame(false)
+                                .desired_width(edit_w)
                                 .font(egui::FontId::proportional(14.0))
                                 .vertical_align(egui::Align::Center)
-                                .hint_text("Digite uma mensagem..."),
+                                .hint_text(if can_chat {
+                                    "Digite uma mensagem..."
+                                } else {
+                                    "Chat desativado nesta sala"
+                                }),
                         );
 
                         let now_typing = !draft.trim().is_empty();
@@ -876,41 +1591,133 @@ pub fn render_chat_panel(
                             act.typing_changed = Some(now_typing);
                         }
 
-                        // GIF: h-9 rounded-[0.75rem] px-2 text-xs font-bold text-zinc-400.
-                        let (gif_rect, gif_resp) =
-                            ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
-                        if gif_resp.hovered() {
-                            ui.painter().rect_filled(gif_rect, Rounding::same(12.0), BORDER_SUBTLE);
+                        #[cfg(feature = "mod_chat_avancado")]
+                        if let Some(ref mut ca) = chat_adv {
+                            let em_r = icons::icon_button(
+                                ui,
+                                Vec2::new(28.0, 36.0),
+                                if ca.state.emoji_picker_open {
+                                    BORDER_SUBTLE
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                                Stroke::NONE,
+                                Rounding::same(10.0),
+                                "Emojis",
+                                |p, c, col| icons::paint_reaction_smile(p, c, 15.0, col),
+                                if ca.state.emoji_picker_open {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            );
+                            if em_r.clicked() {
+                                ca.state.emoji_picker_open = !ca.state.emoji_picker_open;
+                                if ca.state.emoji_picker_open {
+                                    ca.state.gif_picker_open = false;
+                                    if !can_emoji_here {
+                                        ca.state.emoji_tab_unicode = true;
+                                    }
+                                }
+                            }
+
+                            let (gif_rect, gif_resp) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 36.0), Sense::click());
+                            if ca.state.gif_picker_open || gif_resp.hovered() {
+                                ui.painter().rect_filled(gif_rect, Rounding::same(10.0), BORDER_SUBTLE);
+                            }
+                            ui.painter().text(
+                                gif_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "GIF",
+                                egui::FontId::proportional(11.5),
+                                if ca.state.gif_picker_open {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            );
+                            if gif_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(if can_gif_here {
+                                    "Enviar GIF"
+                                } else {
+                                    "GIFs desativados nesta sala"
+                                })
+                                .clicked()
+                                && can_gif_here
+                            {
+                                ca.state.gif_picker_open = !ca.state.gif_picker_open;
+                                if ca.state.gif_picker_open {
+                                    ca.state.emoji_picker_open = false;
+                                }
+                            }
+                        } else {
+                            let (gif_rect, gif_resp) =
+                                ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
+                            if gif_resp.hovered() {
+                                ui.painter().rect_filled(gif_rect, Rounding::same(12.0), BORDER_SUBTLE);
+                            }
+                            ui.painter().text(
+                                gif_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "GIF",
+                                egui::FontId::proportional(12.0),
+                                TEXT_SECONDARY,
+                            );
+                            gif_resp.on_hover_text("Adicionar GIF (requer modificacao Chat avancado)");
                         }
-                        ui.painter().text(
-                            gif_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "GIF",
-                            egui::FontId::proportional(12.0),
-                            TEXT_SECONDARY,
-                        );
-                        gif_resp.on_hover_text("Adicionar GIF");
+                        #[cfg(not(feature = "mod_chat_avancado"))]
+                        {
+                            let (gif_rect, gif_resp) =
+                                ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
+                            if gif_resp.hovered() {
+                                ui.painter().rect_filled(gif_rect, Rounding::same(12.0), BORDER_SUBTLE);
+                            }
+                            ui.painter().text(
+                                gif_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "GIF",
+                                egui::FontId::proportional(12.0),
+                                TEXT_SECONDARY,
+                            );
+                            gif_resp.on_hover_text("Adicionar GIF (requer modificacao Chat avancado)");
+                        }
 
                         let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            can_chat && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let has_text = !draft.trim().is_empty();
+                        let can_send = can_chat && (has_text || has_pending);
                         // Enviar: h-9 w-9 rounded-[0.75rem]; claro (zinc-50) quando da para enviar.
                         let send_resp = icons::icon_button(
                             ui,
                             Vec2::splat(36.0),
-                            if has_text { Color32::from_rgb(250, 250, 251) } else { Color32::TRANSPARENT },
+                            if can_send { Color32::from_rgb(250, 250, 251) } else { Color32::TRANSPARENT },
                             Stroke::NONE,
                             Rounding::same(12.0),
                             "Enviar",
                             |p, c, col| icons::paint_send(p, c, 16.0, col),
-                            if has_text { BG_SURFACE } else { Color32::from_rgb(80, 83, 95) },
+                            if can_send { BG_SURFACE } else { Color32::from_rgb(80, 83, 95) },
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
 
-                        if (send_resp.clicked() || enter) && has_text {
-                            act.send_text = Some(draft.trim().to_string());
-                            act.reply_to = reply_target.clone();
-                            draft.clear();
+                        if (send_resp.clicked() || enter) && can_send {
+                            #[cfg(feature = "mod_chat_avancado")]
+                            if has_pending {
+                                act.send_media =
+                                    Some((draft.trim().to_string(), reply_target.clone()));
+                                draft.clear();
+                            } else if has_text {
+                                act.send_text = Some(draft.trim().to_string());
+                                act.reply_to = reply_target.clone();
+                                draft.clear();
+                            }
+                            #[cfg(not(feature = "mod_chat_avancado"))]
+                            if has_text {
+                                act.send_text = Some(draft.trim().to_string());
+                                act.reply_to = reply_target.clone();
+                                draft.clear();
+                            }
                             if *was_typing {
                                 *was_typing = false;
                                 act.typing_changed = Some(false);

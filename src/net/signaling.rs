@@ -54,6 +54,11 @@ pub enum SignalingCommand {
         text: String,
         reply_to: Option<ChatReplyTo>,
     },
+    #[cfg(feature = "mod_chat_avancado")]
+    SendGif {
+        url: String,
+        reply_to: Option<ChatReplyTo>,
+    },
     SendTyping(bool),
     SetMic(bool),
     SetMicsMuted(bool),
@@ -121,6 +126,7 @@ pub enum SignalingCommand {
         enabled: Option<bool>,
         watermark: Option<bool>,
     },
+    UpdateLiteMods(Vec<String>),
     SendRawJson(Value),
     Disconnect,
 }
@@ -159,6 +165,8 @@ pub enum SignalingEvent {
         capture_protected: bool,
         capture_watermark: bool,
         permissions: RoomPermissions,
+        room_theme: Option<String>,
+        room_location: Option<(f64, f64)>,
         reclaimed: bool,
     },
     JoinError {
@@ -231,11 +239,30 @@ pub enum SignalingEvent {
         capture_protected: bool,
         capture_watermark: bool,
         permissions: RoomPermissions,
+        room_theme: Option<String>,
+        room_location: Option<(f64, f64)>,
     },
     #[cfg(feature = "mod_permissoes_chamada")]
     RoomBans(Vec<RoomBan>),
     #[cfg(feature = "mod_ferramentas")]
     RoomToolMessage(Value),
+    #[cfg(feature = "mod_mensagens")]
+    DmOrCallEvent(Value),
+    #[cfg(feature = "mod_grupos")]
+    GroupEvent(Value),
+    #[cfg(feature = "mod_temas")]
+    ThemeLiked(Value),
+    #[cfg(feature = "mod_loja")]
+    StoreGiftEvent(Value),
+    #[cfg(feature = "mod_gravacao")]
+    RecordingNotice {
+        from: String,
+        name: Option<String>,
+        channel: String,
+        on: bool,
+    },
+    #[cfg(feature = "mod_controle_remoto")]
+    RemoteOrTranscriptEvent(Value),
     RoomPermissionDenied(String),
     RoomRemoved {
         banned: bool,
@@ -283,6 +310,7 @@ struct SessionState {
     cameras_count: usize,
     enable_tools_mod: bool,
     enable_perms_mod: bool,
+    lite_mods: Vec<String>,
 }
 
 impl SessionState {
@@ -308,6 +336,7 @@ impl SessionState {
             cameras_count: 0,
             enable_tools_mod,
             enable_perms_mod,
+            lite_mods: read_installed_modifications(),
         }
     }
 }
@@ -341,7 +370,22 @@ pub fn spawn_signaling_actor(
 
             emit(SignalingEvent::StatusChanged(SignalingStatus::Connecting));
             let url = ws_url_with_locale(&session.ws_url);
-            let conn = connect_async(&url).await;
+            let conn = match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                url.as_str(),
+            ) {
+                Ok(mut req) => {
+                    if let Ok(ua) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(
+                        &crate::config::desktop_user_agent(),
+                    ) {
+                        req.headers_mut().insert(
+                            tokio_tungstenite::tungstenite::http::header::USER_AGENT,
+                            ua,
+                        );
+                    }
+                    connect_async(req).await
+                }
+                Err(e) => Err(e),
+            };
 
             let ws_stream = match conn {
                 Ok((stream, _)) => {
@@ -486,6 +530,23 @@ pub fn spawn_signaling_actor(
                                     let _ = ws_write.send(Message::Text(payload.to_string())).await;
                                 }
                             }
+                            #[cfg(feature = "mod_chat_avancado")]
+                            SignalingCommand::SendGif { url, reply_to } => {
+                                let trimmed = url.trim();
+                                if !trimmed.is_empty() {
+                                    let mut payload = json!({
+                                        "type": "chat",
+                                        "kind": "gif",
+                                        "url": trimmed,
+                                    });
+                                    if let Some(rt_obj) = reply_to {
+                                        if let Ok(v) = serde_json::to_value(rt_obj) {
+                                            payload["replyTo"] = v;
+                                        }
+                                    }
+                                    let _ = ws_write.send(Message::Text(payload.to_string())).await;
+                                }
+                            }
                             SignalingCommand::SendTyping(typing) => {
                                 let _ = ws_write.send(Message::Text(json!({ "type": "typing", "typing": typing }).to_string())).await;
                             }
@@ -605,6 +666,15 @@ pub fn spawn_signaling_actor(
                                     .send(Message::Text(Value::Object(payload).to_string()))
                                     .await;
                             }
+                            SignalingCommand::UpdateLiteMods(mods) => {
+                                session.enable_tools_mod = cfg!(feature = "mod_ferramentas")
+                                    && mods.iter().any(|m| m == crate::config::MOD_FERRAMENTAS);
+                                session.enable_perms_mod = cfg!(feature = "mod_permissoes_chamada")
+                                    && mods.iter().any(|m| m == crate::config::MOD_PERMISSOES_CHAMADA);
+                                session.lite_mods = mods;
+                                let reg = build_register_payload(&session);
+                                let _ = ws_write.send(Message::Text(reg.to_string())).await;
+                            }
                             SignalingCommand::SendRawJson(payload) => {
                                 let _ = ws_write.send(Message::Text(payload.to_string())).await;
                             }
@@ -692,6 +762,13 @@ fn handle_pre_connect_cmd(cmd: SignalingCommand, session: &mut SessionState) {
             session.desired_room = None;
             session.should_run = false;
         }
+        SignalingCommand::UpdateLiteMods(mods) => {
+            session.enable_tools_mod = cfg!(feature = "mod_ferramentas")
+                && mods.iter().any(|m| m == crate::config::MOD_FERRAMENTAS);
+            session.enable_perms_mod = cfg!(feature = "mod_permissoes_chamada")
+                && mods.iter().any(|m| m == crate::config::MOD_PERMISSOES_CHAMADA);
+            session.lite_mods = mods;
+        }
         _ => {}
     }
 }
@@ -742,6 +819,13 @@ async fn wait_reconnect_or_cmd(
                     SignalingCommand::LeaveRoom => {
                         session.desired_room = None;
                     }
+                    SignalingCommand::UpdateLiteMods(mods) => {
+                        session.enable_tools_mod = cfg!(feature = "mod_ferramentas")
+                            && mods.iter().any(|m| m == crate::config::MOD_FERRAMENTAS);
+                        session.enable_perms_mod = cfg!(feature = "mod_permissoes_chamada")
+                            && mods.iter().any(|m| m == crate::config::MOD_PERMISSOES_CHAMADA);
+                        session.lite_mods = mods;
+                    }
                     _ => {}
                 }
             }
@@ -768,7 +852,7 @@ fn build_register_payload(session: &SessionState) -> Value {
         "version": "1.1.13-lite.rust",
         // Metricas do Lite no admin (versao em uso, atualizacoes, modificacoes instaladas).
         "liteVersion": env!("CARGO_PKG_VERSION"),
-        "liteMods": installed_modifications(),
+        "liteMods": &session.lite_mods,
         "announcesLeave": true,
     })
 }
@@ -1004,6 +1088,13 @@ fn handle_server_message(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let permissions = RoomPermissions::from_json(msg.get("permissions"));
+            let room_theme = msg
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let room_location = extract_room_location(msg.get("location"));
             let reclaimed = msg
                 .get("reclaimed")
                 .and_then(|v| v.as_bool())
@@ -1027,6 +1118,8 @@ fn handle_server_message(
                 capture_protected,
                 capture_watermark,
                 permissions,
+                room_theme,
+                room_location,
                 reclaimed,
             });
             None
@@ -1248,6 +1341,13 @@ fn handle_server_message(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let permissions = RoomPermissions::from_json(msg.get("permissions"));
+            let room_theme = msg
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let room_location = extract_room_location(msg.get("location"));
             emit(SignalingEvent::RoomSettings {
                 owner_id,
                 admins,
@@ -1258,6 +1358,8 @@ fn handle_server_message(
                 capture_protected,
                 capture_watermark,
                 permissions,
+                room_theme,
+                room_location,
             });
             None
         }
@@ -1390,6 +1492,93 @@ fn handle_server_message(
             }
             None
         }
+        "dm"
+        | "dm-read"
+        | "dm-unread"
+        | "dm-pinned"
+        | "dm-typing"
+        | "dm-seen"
+        | "dm-reactions"
+        | "dm-edited"
+        | "dm-call"
+        | "dm-deleted"
+        | "dm-settings"
+        | "call-incoming"
+        | "call-outgoing"
+        | "call-accepted"
+        | "call-ended" => {
+            #[cfg(feature = "mod_mensagens")]
+            emit(SignalingEvent::DmOrCallEvent(msg.clone()));
+            None
+        }
+        "group-message"
+        | "group-message-deleted"
+        | "group-message-updated"
+        | "group-message-reactions"
+        | "group-updated"
+        | "group-removed"
+        | "group-voice"
+        | "group-read"
+        | "group-typing"
+        | "group-order"
+        | "group-layout"
+        | "group-moved"
+        | "room-converted"
+        | "room-to-group-result"
+        | "group-notify" => {
+            #[cfg(feature = "mod_grupos")]
+            emit(SignalingEvent::GroupEvent(msg.clone()));
+            None
+        }
+        "theme-liked" => {
+            #[cfg(feature = "mod_temas")]
+            emit(SignalingEvent::ThemeLiked(msg.clone()));
+            None
+        }
+        "premium-gift" | "premium-gift-redeemed" => {
+            #[cfg(feature = "mod_loja")]
+            emit(SignalingEvent::StoreGiftEvent(msg.clone()));
+            None
+        }
+        "recording-notice" => {
+            #[cfg(feature = "mod_gravacao")]
+            {
+                let from = msg
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !from.is_empty() {
+                    let name = msg.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                    let channel = msg
+                        .get("channel")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("screen")
+                        .to_string();
+                    let on = msg.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    emit(SignalingEvent::RecordingNotice {
+                        from,
+                        name,
+                        channel,
+                        on,
+                    });
+                }
+            }
+            None
+        }
+        "peer-remote-control"
+        | "remote-control-open"
+        | "remote-control-request"
+        | "remote-control-requested"
+        | "remote-control-offer"
+        | "remote-control-offered"
+        | "remote-control-result"
+        | "remote-control-answer"
+        | "live-transcript" => {
+            #[cfg(feature = "mod_controle_remoto")]
+            emit(SignalingEvent::RemoteOrTranscriptEvent(msg.clone()));
+            None
+        }
         _ => None,
     }
 }
@@ -1453,6 +1642,17 @@ fn extract_string_array(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn extract_room_location(val: Option<&Value>) -> Option<(f64, f64)> {
+    let obj = val?.as_object()?;
+    let lat = obj.get("lat")?.as_f64()?;
+    let lng = obj.get("lng")?.as_f64()?;
+    if lat.is_finite() && lng.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng) {
+        Some((lat, lng))
+    } else {
+        None
+    }
+}
+
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1460,16 +1660,12 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Modificacoes instaladas (o `modifications.json` que o setup grava ao lado do executavel).
-/// Lido uma vez por execucao: so muda quando o setup roda de novo, e ai o app reinicia.
-fn installed_modifications() -> &'static [String] {
-    static MODS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    MODS.get_or_init(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("modifications.json")))
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|raw| crate::config::AppConfig::parse_modifications_manifest(&raw))
-            .unwrap_or_default()
-    })
+/// Modificacoes instaladas (o `modifications.json` ao lado do executavel).
+fn read_installed_modifications() -> Vec<String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("modifications.json")))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|raw| crate::config::AppConfig::parse_modifications_manifest(&raw))
+        .unwrap_or_default()
 }

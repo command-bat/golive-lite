@@ -629,6 +629,8 @@ pub enum ToolPayload {
         counts: Vec<u64>,
         total_voters: u64,
         mine: Vec<String>,
+        anonymous: bool,
+        ends_at: Option<u64>,
     },
     Wheel {
         entries: Vec<WheelEntry>,
@@ -765,6 +767,8 @@ impl RoomTool {
                             .map(|xs| xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     })
                     .unwrap_or_default(),
+                anonymous: v.get("anonymous").and_then(|b| b.as_bool()).unwrap_or(false),
+                ends_at: v.get("endsAt").and_then(|n| n.as_u64()),
             },
             "wheel" => ToolPayload::Wheel {
                 entries: v
@@ -2363,6 +2367,18 @@ pub struct RoomToolsState {
     pub poll_question_draft: String,
     pub poll_options_draft: Vec<String>,
     pub poll_multi_draft: bool,
+    pub poll_anonymous_draft: bool,
+    pub poll_announce_draft: bool,
+    pub poll_duration_draft: Option<u32>,
+    pub create_task_rules: TaskRules,
+    pub create_wheel_remove_winner: bool,
+    pub create_wheel_announce: bool,
+    pub hidden_for_me: HashSet<String>,
+    pub settings_open_for: Option<String>,
+    pub settings_title_draft: String,
+    pub settings_access_draft: String,
+    pub settings_allowed_draft: HashSet<String>,
+    pub confirm_close_for: Option<String>,
     pub task_input_draft: String,
     pub task_filter: HashMap<String, u8>,
     pub task_priority_draft: HashMap<String, String>,
@@ -2427,7 +2443,51 @@ pub struct RoomToolsState {
     pub annotate_off: std::collections::HashSet<String>,
     /// Traco de anotacao em andamento: (chave da midia, pontos 0..1).
     pub annotate_drawing: Option<(String, Vec<f32>)>,
+    /// Texto sendo digitado sobre uma midia (a `textarea` do `DrawingSurface` do site).
+    pub annotate_text: Option<AnnotateTextDraft>,
+    /// Tracos que a borracha ja pegou, escondidos ate o servidor tira-los (1,5 s como o site).
+    pub annotate_erasing: HashSet<String>,
+    pub annotate_erasing_until: Option<Instant>,
+    /// O "Anotar na tela" de baixo (`AnnotateDock`): aberto e a confirmacao de desligar.
+    pub annotate_dock_open: bool,
+    pub annotate_dock_confirm_off: bool,
+    /// O traco que esta pessoa desenha agora, indo ao vivo para a sala (`outgoingLive` do site).
+    pub own_live: Option<OwnLiveStroke>,
+    /// Tracos enviados e ainda sem a copia do servidor (`optimistic` do site), por clientId.
+    pub optimistic: Vec<OptimisticStroke>,
+    /// Quando chegou o ultimo pedaco de cada traco ao vivo de outra pessoa (some apos 4 s parado).
+    pub wb_live_seen: HashMap<String, Instant>,
 }
+
+/// Ver `RoomToolsState::own_live`.
+pub struct OwnLiveStroke {
+    pub tool_id: String,
+    pub live_id: String,
+    pub sent: usize,
+    pub last_at: Option<Instant>,
+}
+
+/// Ver `RoomToolsState::optimistic`.
+pub struct OptimisticStroke {
+    pub tool_id: String,
+    pub stroke: ToolStroke,
+    pub at: Instant,
+}
+
+/// Ver `RoomToolsState::annotate_text`.
+pub struct AnnotateTextDraft {
+    pub media_key: String,
+    pub x: f32,
+    pub y: f32,
+    pub value: String,
+    pub focused_once: bool,
+}
+
+/// `LIVE_SEND_MS`, `LIVE_MAX_VALUES` e `LIVE_STALE_MS` do site.
+const LIVE_SEND: std::time::Duration = std::time::Duration::from_millis(60);
+const LIVE_MAX_VALUES: usize = 600;
+const LIVE_STALE: std::time::Duration = std::time::Duration::from_millis(4_000);
+const OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_millis(8_000);
 
 impl Default for RoomToolsState {
     fn default() -> Self {
@@ -2445,7 +2505,8 @@ impl RoomToolsState {
             panel_expanded: false,
             active_tool_id: None,
             creating_kind: None,
-            pen_color: "#111827".to_string(),
+            // `pen` inicial do site: vermelho, 4, caneta.
+            pen_color: "#ef4444".to_string(),
             pen_width: 4.0,
             pen_shape: "pen".to_string(),
             active_draw_points: Vec::new(),
@@ -2465,6 +2526,18 @@ impl RoomToolsState {
             poll_question_draft: String::new(),
             poll_options_draft: vec![String::new(), String::new()],
             poll_multi_draft: false,
+            poll_anonymous_draft: false,
+            poll_announce_draft: true,
+            poll_duration_draft: None,
+            create_task_rules: TaskRules::default(),
+            create_wheel_remove_winner: false,
+            create_wheel_announce: true,
+            hidden_for_me: HashSet::new(),
+            settings_open_for: None,
+            settings_title_draft: String::new(),
+            settings_access_draft: "everyone".to_string(),
+            settings_allowed_draft: HashSet::new(),
+            confirm_close_for: None,
             task_input_draft: String::new(),
             task_filter: HashMap::new(),
             task_priority_draft: HashMap::new(),
@@ -2526,6 +2599,14 @@ impl RoomToolsState {
             server_error: None,
             annotate_off: std::collections::HashSet::new(),
             annotate_drawing: None,
+            annotate_text: None,
+            annotate_erasing: HashSet::new(),
+            annotate_erasing_until: None,
+            annotate_dock_open: false,
+            annotate_dock_confirm_off: false,
+            own_live: None,
+            optimistic: Vec::new(),
+            wb_live_seen: HashMap::new(),
         }
     }
 
@@ -2570,6 +2651,131 @@ impl RoomToolsState {
                 false
             }
         })
+    }
+
+    /// O traco em andamento, para a sala ver enquanto ele cresce (`drawLive` do site): no maximo
+    /// uma mensagem a cada 60 ms; a mao livre manda so os pontos novos desde a ultima.
+    pub fn live_stroke_cmd(
+        &mut self,
+        tool_id: &str,
+        shape: &str,
+        color: &str,
+        width: f32,
+        points: &[f32],
+        target: Option<&str>,
+    ) -> Option<Value> {
+        let now = Instant::now();
+        if self.own_live.as_ref().map_or(true, |l| l.tool_id != tool_id) {
+            let live_id = self.next_stroke_client_id();
+            self.own_live = Some(OwnLiveStroke { tool_id: tool_id.to_string(), live_id, sent: 0, last_at: None });
+        }
+        let entry = self.own_live.as_mut()?;
+        if entry.last_at.is_some_and(|t| now.saturating_duration_since(t) < LIVE_SEND) {
+            return None;
+        }
+        let points = &points[..points.len().min(3000)];
+        let freehand = shape == "pen" || shape == "highlighter";
+        let offset = if freehand && entry.sent <= points.len() { entry.sent } else { 0 };
+        let end = (offset + LIVE_MAX_VALUES).min(points.len());
+        let slice = &points[offset..end];
+        if freehand && slice.is_empty() {
+            return None;
+        }
+        entry.sent = offset + slice.len();
+        entry.last_at = Some(now);
+        let mut msg = json!({
+            "type": "tool-stroke-live",
+            "id": tool_id,
+            "liveId": entry.live_id,
+            "shape": shape,
+            "color": color,
+            "width": width,
+            "offset": offset,
+            "points": slice,
+        });
+        if let Some(t) = target {
+            msg["target"] = Value::String(t.to_string());
+        }
+        Some(msg)
+    }
+
+    /// Caneta levantada sem traco: tira a copia ao vivo da tela dos outros.
+    pub fn cancel_live_cmd(&mut self) -> Option<Value> {
+        let entry = self.own_live.take()?;
+        entry
+            .last_at
+            .map(|_| json!({ "type": "tool-stroke-live", "id": entry.tool_id, "liveId": entry.live_id, "end": true }))
+    }
+
+    /// O traco terminado (`addStroke` do site): vai com o id da copia ao vivo, que e o que a
+    /// tira da tela dos outros, e aparece na hora (otimista) ate a copia do servidor voltar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_stroke_cmd(
+        &mut self,
+        tool_id: &str,
+        shape: &str,
+        color: &str,
+        width: f32,
+        points: &[f32],
+        text: Option<&str>,
+        target: Option<&str>,
+        self_uid: Option<&str>,
+    ) -> Value {
+        let client_id = match self.own_live.take() {
+            Some(l) if l.tool_id == tool_id => l.live_id,
+            _ => self.next_stroke_client_id(),
+        };
+        let points = &points[..points.len().min(3000)];
+        self.optimistic.push(OptimisticStroke {
+            tool_id: tool_id.to_string(),
+            stroke: ToolStroke {
+                id: client_id.clone(),
+                by: self_uid.unwrap_or("").to_string(),
+                shape: shape.to_string(),
+                color: color.to_string(),
+                width,
+                points: points.to_vec(),
+                text: text.map(str::to_string),
+                src: None,
+                target: target.map(str::to_string),
+            },
+            at: Instant::now(),
+        });
+        let mut msg = cmd_add_stroke_on(tool_id, shape, color, width, points, &client_id, target);
+        if let Some(t) = text {
+            msg["stroke"]["text"] = Value::String(t.to_string());
+        }
+        msg
+    }
+
+    /// Limpeza dos tracos com prazo: ao vivo parado ha 4 s, otimista sem resposta ha 8 s e a
+    /// borracha (1,5 s). Devolve se ainda ha algo com prazo (para agendar o proximo quadro).
+    pub fn tick_strokes(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.optimistic.is_empty() {
+            self.optimistic.retain(|o| now.saturating_duration_since(o.at) < OPTIMISTIC_TTL);
+        }
+        if !self.wb_live_seen.is_empty() {
+            let stale: Vec<String> = self
+                .wb_live_seen
+                .iter()
+                .filter(|(_, t)| now.saturating_duration_since(**t) >= LIVE_STALE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale {
+                self.wb_live_seen.remove(&k);
+                if let Some((tool_id, key)) = k.split_once('\u{1}') {
+                    if let Some(map) = self.wb_live_strokes.get_mut(tool_id) {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+        if self.annotate_erasing_until.is_some_and(|t| now >= t) {
+            self.annotate_erasing.clear();
+            self.annotate_erasing_until = None;
+        }
+        !self.optimistic.is_empty() || !self.wb_live_seen.is_empty() || self.annotate_erasing_until.is_some()
     }
 
     pub fn next_stroke_client_id(&mut self) -> String {
@@ -2625,6 +2831,8 @@ impl RoomToolsState {
                 self.calc_seq.clear();
                 self.wheel_spin_starts.clear();
                 self.wb_live_strokes.clear();
+                self.wb_live_seen.clear();
+                self.optimistic.clear();
                 self.doc_parsed_cache.clear();
                 if let Some(arr) = msg.get("tools").and_then(|v| v.as_array()) {
                     for item in arr {
@@ -2716,6 +2924,11 @@ impl RoomToolsState {
                     self.text_syncs.remove(id);
                     self.calc_seq.remove(id);
                     self.wb_live_strokes.remove(id);
+                    self.wb_live_seen.retain(|k, _| !k.starts_with(&format!("{}\u{1}", id)));
+                    self.optimistic.retain(|o| o.tool_id != id);
+                    if self.own_live.as_ref().is_some_and(|l| l.tool_id == id) {
+                        self.own_live = None;
+                    }
                     self.wb_selected_stroke.remove(id);
                     self.doc_parsed_cache.remove(id);
                     self.doc_undo.remove(id);
@@ -2739,6 +2952,12 @@ impl RoomToolsState {
                         if let Some(acc) = msg.get("access").and_then(|v| v.as_str()) {
                             tool.access = acc.to_string();
                         }
+                        if let Some(arr) = msg.get("allowed").and_then(|v| v.as_array()) {
+                            tool.allowed = arr
+                                .iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect();
+                        }
                         if let Some(lang) = msg.get("language").and_then(|v| v.as_str()) {
                             if let ToolPayload::Text {
                                 ref mut language, ..
@@ -2761,6 +2980,8 @@ impl RoomToolsState {
                         if let Some(live_map) = self.wb_live_strokes.get_mut(id) {
                             live_map.remove(&format!("{}:{}", by, client_id));
                         }
+                        self.wb_live_seen.remove(&format!("{}\u{1}{}:{}", id, by, client_id));
+                        self.optimistic.retain(|o| o.stroke.id != client_id);
                     }
                     if let Some(Ok(stroke)) = msg
                         .get("stroke")
@@ -2790,11 +3011,14 @@ impl RoomToolsState {
                     let live_id = msg.get("liveId").and_then(|v| v.as_str()).unwrap_or("");
                     if !by.is_empty() && !live_id.is_empty() {
                         let key = format!("{}:{}", by, live_id);
+                        let seen_key = format!("{}\u{1}{}", id, key);
                         if msg.get("end").and_then(|v| v.as_bool()).unwrap_or(false) {
                             if let Some(map) = self.wb_live_strokes.get_mut(id) {
                                 map.remove(&key);
                             }
-                        } else {
+                            self.wb_live_seen.remove(&seen_key);
+                        } else if self.tools.iter().any(|t| t.id == id) {
+                            self.wb_live_seen.insert(seen_key, Instant::now());
                             let pts: Vec<f32> = msg
                                 .get("points")
                                 .and_then(|v| v.as_array())
@@ -3114,6 +3338,16 @@ pub fn cmd_reaction(tool_id: &str, emoji: &str, target: &str) -> Value {
 
 pub fn cmd_close_tool(id: &str) -> Value {
     json!({ "type": "tool-close", "id": id })
+}
+
+pub fn cmd_tool_access(id: &str, title: &str, access: &str, allowed: &[String]) -> Value {
+    json!({
+        "type": "tool-access",
+        "id": id,
+        "title": title.trim(),
+        "access": access,
+        "allowed": allowed,
+    })
 }
 
 pub fn cmd_add_stroke(
@@ -3599,5 +3833,73 @@ mod tests {
         );
         assert!(st.has_active_reactions());
         assert_eq!(st.reactions.len(), 1);
+    }
+
+    #[test]
+    fn live_strokes_go_out_in_pieces_and_the_final_one_replaces_them() {
+        let mut st = RoomToolsState::new();
+        let first = st
+            .live_stroke_cmd("t1", "pen", "#ef4444", 4.0, &[0.1, 0.1, 0.2, 0.2], Some("screen:p1"))
+            .expect("first piece");
+        assert_eq!(first["type"], "tool-stroke-live");
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["target"], "screen:p1");
+        assert_eq!(first["points"].as_array().unwrap().len(), 4);
+        let live_id = first["liveId"].as_str().unwrap().to_string();
+        // Dentro dos 60 ms: espera a proxima.
+        assert!(st.live_stroke_cmd("t1", "pen", "#ef4444", 4.0, &[0.1, 0.1, 0.2, 0.2, 0.3, 0.3], None).is_none());
+        st.own_live.as_mut().unwrap().last_at = Some(Instant::now() - std::time::Duration::from_millis(100));
+        let second = st
+            .live_stroke_cmd("t1", "pen", "#ef4444", 4.0, &[0.1, 0.1, 0.2, 0.2, 0.3, 0.3], None)
+            .expect("second piece");
+        assert_eq!(second["offset"], 4);
+        assert_eq!(second["points"].as_array().unwrap().len(), 2);
+        assert_eq!(second["liveId"], live_id.as_str());
+        let done = st.finish_stroke_cmd("t1", "pen", "#ef4444", 4.0, &[0.1, 0.1, 0.3, 0.3], None, Some("screen:p1"), Some("u1"));
+        assert_eq!(done["type"], "tool-stroke");
+        assert_eq!(done["clientId"], live_id.as_str());
+        assert_eq!(done["stroke"]["target"], "screen:p1");
+        assert!(st.own_live.is_none());
+        assert_eq!(st.optimistic.len(), 1);
+        // A copia do servidor tira a otimista.
+        st.tools.push(RoomTool::from_json(&json!({
+            "id": "t1", "kind": "annotate", "title": "A", "access": "everyone", "allowed": [],
+            "createdById": "u1", "createdByName": "Eu", "strokes": []
+        })).unwrap());
+        st.handle_server_message(&json!({
+            "type": "tool-stroke", "id": "t1", "clientId": live_id,
+            "stroke": { "id": "srv1", "by": "u1", "shape": "pen", "color": "#ef4444", "width": 4,
+                        "points": [0.1, 0.1, 0.3, 0.3], "target": "screen:p1" }
+        }), None);
+        assert!(st.optimistic.is_empty());
+    }
+
+    #[test]
+    fn a_shape_lifted_without_a_stroke_takes_its_live_copy_back() {
+        let mut st = RoomToolsState::new();
+        assert!(st.cancel_live_cmd().is_none());
+        st.live_stroke_cmd("t1", "rect", "#ef4444", 4.0, &[0.1, 0.1], None).expect("sent");
+        let end = st.cancel_live_cmd().expect("end");
+        assert_eq!(end["end"], true);
+    }
+
+    #[test]
+    fn someone_elses_live_stroke_goes_away_after_quiet_seconds() {
+        let mut st = RoomToolsState::new();
+        st.tools.push(RoomTool::from_json(&json!({
+            "id": "t1", "kind": "annotate", "title": "A", "access": "everyone", "allowed": [],
+            "createdById": "u1", "createdByName": "Eu", "strokes": []
+        })).unwrap());
+        st.handle_server_message(&json!({
+            "type": "tool-stroke-live", "id": "t1", "by": "u2", "liveId": "x1", "shape": "pen",
+            "color": "#22c55e", "width": 4, "offset": 0, "points": [0.1, 0.1, 0.2, 0.2], "target": "screen:p1"
+        }), None);
+        assert_eq!(st.wb_live_strokes["t1"].len(), 1);
+        assert!(st.tick_strokes());
+        for t in st.wb_live_seen.values_mut() {
+            *t = Instant::now() - std::time::Duration::from_secs(5);
+        }
+        assert!(!st.tick_strokes());
+        assert!(st.wb_live_strokes["t1"].is_empty());
     }
 }

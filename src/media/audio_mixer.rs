@@ -33,6 +33,12 @@ pub struct AudioMixer {
     pub deafened: Arc<AtomicBool>,
     stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     out_sample_rate: Arc<Mutex<u32>>,
+    #[cfg(feature = "mod_gravacao")]
+    record_active: Arc<AtomicBool>,
+    #[cfg(feature = "mod_gravacao")]
+    record_sink: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>>,
+    #[cfg(feature = "mod_gravacao")]
+    record_source_filter: Arc<Mutex<Option<String>>>,
 }
 
 impl AudioMixer {
@@ -42,6 +48,31 @@ impl AudioMixer {
             deafened: Arc::new(AtomicBool::new(false)),
             stop_tx: Mutex::new(None),
             out_sample_rate: Arc::new(Mutex::new(48_000)),
+            #[cfg(feature = "mod_gravacao")]
+            record_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "mod_gravacao")]
+            record_sink: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "mod_gravacao")]
+            record_source_filter: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(feature = "mod_gravacao")]
+    pub fn set_recording_tap(
+        &self,
+        sink: Option<std::sync::mpsc::SyncSender<Vec<i16>>>,
+        target_peer: Option<String>,
+    ) {
+        self.record_active.store(false, Ordering::Release);
+        if let Ok(mut f) = self.record_source_filter.lock() {
+            *f = target_peer;
+        }
+        let has_sink = sink.is_some();
+        if let Ok(mut s) = self.record_sink.lock() {
+            *s = sink;
+        }
+        if has_sink {
+            self.record_active.store(true, Ordering::Release);
         }
     }
 
@@ -59,6 +90,12 @@ impl AudioMixer {
         let queues = self.queues.clone();
         let deafened = self.deafened.clone();
         let out_sample_rate = self.out_sample_rate.clone();
+        #[cfg(feature = "mod_gravacao")]
+        let rec_active = self.record_active.clone();
+        #[cfg(feature = "mod_gravacao")]
+        let rec_sink = self.record_sink.clone();
+        #[cfg(feature = "mod_gravacao")]
+        let rec_filter = self.record_source_filter.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
 
@@ -99,6 +136,16 @@ impl AudioMixer {
                 let mut frac: f64 = 0.0;
                 let mut last_mixed_sample: f32 = 0.0;
                 let mut priority_guard: Option<AudioThreadPriorityGuard> = None;
+                #[cfg(feature = "mod_gravacao")]
+                let mut tap_buf: Vec<i16> = Vec::new();
+                #[cfg(feature = "mod_gravacao")]
+                let rec_active_i16 = rec_active.clone();
+                #[cfg(feature = "mod_gravacao")]
+                let rec_sink_i16 = rec_sink.clone();
+                #[cfg(feature = "mod_gravacao")]
+                let rec_filter_i16 = rec_filter.clone();
+                #[cfg(feature = "mod_gravacao")]
+                let mut tap_buf_i16: Vec<i16> = Vec::new();
 
                 let stream_res = match supported.sample_format() {
                     cpal::SampleFormat::F32 => device.build_output_stream(
@@ -115,6 +162,14 @@ impl AudioMixer {
                                 &mut last_mixed_sample,
                                 &queues,
                                 &deafened,
+                                #[cfg(feature = "mod_gravacao")]
+                                &rec_active,
+                                #[cfg(feature = "mod_gravacao")]
+                                &rec_sink,
+                                #[cfg(feature = "mod_gravacao")]
+                                &rec_filter,
+                                #[cfg(feature = "mod_gravacao")]
+                                &mut tap_buf,
                             );
                         },
                         |_| {},
@@ -138,6 +193,14 @@ impl AudioMixer {
                                     &mut last_mixed_sample,
                                     &queues,
                                     &deafened,
+                                    #[cfg(feature = "mod_gravacao")]
+                                    &rec_active_i16,
+                                    #[cfg(feature = "mod_gravacao")]
+                                    &rec_sink_i16,
+                                    #[cfg(feature = "mod_gravacao")]
+                                    &rec_filter_i16,
+                                    #[cfg(feature = "mod_gravacao")]
+                                    &mut tap_buf_i16,
                                 );
                                 for i in 0..chunk {
                                     output[idx + i] = (tmp[i].clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -270,6 +333,17 @@ impl AudioMixer {
     }
 }
 
+#[cfg(feature = "mod_gravacao")]
+fn matches_recording_filter(key: &str, filter_peer: Option<&str>) -> bool {
+    let Some(pid) = filter_peer else {
+        return true;
+    };
+    key == pid
+        || key.strip_prefix("screen:") == Some(pid)
+        || key.strip_prefix("camera:") == Some(pid)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fill_output_f32(
     output: &mut [f32],
     channels: usize,
@@ -278,7 +352,19 @@ fn fill_output_f32(
     last_sample: &mut f32,
     queues: &Arc<Mutex<HashMap<String, PeerAudioQueue>>>,
     deafened: &Arc<AtomicBool>,
+    #[cfg(feature = "mod_gravacao")] rec_active: &Arc<AtomicBool>,
+    #[cfg(feature = "mod_gravacao")] rec_sink: &Arc<Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>>,
+    #[cfg(feature = "mod_gravacao")] rec_filter: &Arc<Mutex<Option<String>>>,
+    #[cfg(feature = "mod_gravacao")] tap_buf: &mut Vec<i16>,
 ) {
+    #[cfg(feature = "mod_gravacao")]
+    let tap_on = rec_active.load(Ordering::Relaxed);
+    #[cfg(feature = "mod_gravacao")]
+    if !tap_on && !tap_buf.is_empty() {
+        tap_buf.clear();
+        tap_buf.shrink_to_fit();
+    }
+
     if deafened.load(Ordering::Relaxed) {
         output.fill(0.0);
         return;
@@ -303,6 +389,11 @@ fn fill_output_f32(
         return;
     };
 
+    #[cfg(feature = "mod_gravacao")]
+    let filter_guard = if tap_on { rec_filter.try_lock().ok() } else { None };
+    #[cfg(feature = "mod_gravacao")]
+    let filter_peer = filter_guard.as_deref().and_then(|o| o.as_deref());
+
     for f in 0..frames {
         *frac += ratio;
         let advance = *frac as usize;
@@ -310,7 +401,9 @@ fn fill_output_f32(
 
         if advance > 0 {
             let mut sum = 0.0f32;
-            for queue in guard.values_mut() {
+            #[cfg(feature = "mod_gravacao")]
+            let mut tap_sum = 0.0f32;
+            for (_key, queue) in guard.iter_mut() {
                 if queue.muted || queue.samples.is_empty() {
                     continue;
                 }
@@ -322,10 +415,27 @@ fn fill_output_f32(
                         break;
                     }
                 }
-                sum += (popped as f32 / 32768.0) * queue.volume;
+                let scaled = (popped as f32 / 32768.0) * queue.volume;
+                sum += scaled;
+                #[cfg(feature = "mod_gravacao")]
+                if tap_on && matches_recording_filter(_key, filter_peer) {
+                    tap_sum += scaled;
+                }
             }
             // Soft-clipping leve para evitar distorcao quando multiplos participantes falam juntos
             *last_sample = sum.tanh();
+            #[cfg(feature = "mod_gravacao")]
+            if tap_on {
+                tap_buf.push((tap_sum.tanh() * 32767.0).round() as i16);
+                if tap_buf.len() >= 960 {
+                    if let Ok(slot) = rec_sink.try_lock() {
+                        if let Some(ref tx) = *slot {
+                            let chunk = std::mem::replace(tap_buf, Vec::with_capacity(960));
+                            let _ = tx.try_send(chunk);
+                        }
+                    }
+                }
+            }
         }
 
         for c in 0..channels {

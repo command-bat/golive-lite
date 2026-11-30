@@ -66,15 +66,7 @@ fn main() {
             None
         };
 
-        let mods_candidate = env_nonempty_path("GOLIVE_LITE_MODS_EXE")
-            .unwrap_or_else(|| manifest_dir.join("../target/release/golive-lite-mods.exe"));
-        let mods_path = if mods_candidate.is_file() {
-            Some(mods_candidate)
-        } else if legacy_exe.is_file() {
-            Some(legacy_exe)
-        } else {
-            None
-        };
+        let mods_path = env_nonempty_path("GOLIVE_LITE_MODS_EXE").filter(|p| p.is_file());
 
         let unins_candidate = env_nonempty_path("GOLIVE_LITE_UNINS_EXE")
             .unwrap_or_else(|| manifest_dir.join("../target/release/golive-lite-unins.exe"));

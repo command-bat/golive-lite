@@ -50,7 +50,7 @@ pub struct AmigosState {
     busy_id: Option<String>,
     error: Option<String>,
     /// id da conta -> (estado, aparelho). So enquanto a pagina esta aberta.
-    presence: HashMap<String, (String, Option<String>)>,
+    pub presence: HashMap<String, (String, Option<String>)>,
     watched: Vec<String>,
     pub add_open: bool,
     add_query: String,
@@ -83,11 +83,6 @@ impl AmigosState {
             tx,
             rx,
         }
-    }
-
-    /// Pedidos esperando resposta (o numero do selo no menu).
-    pub fn incoming_count(&self) -> usize {
-        self.graph.as_ref().map_or(0, |g| g.incoming.len())
     }
 
     pub fn relationship_with(&self, user_id: &str) -> FriendState {
@@ -201,13 +196,14 @@ impl AmigosState {
         reread
     }
 
-    /// Ids que a pagina precisa observar (presenca).
+    /// Ids que precisa observar (presenca): na Home (painel lateral) e na pagina de Amigos.
     fn wanted_presence(&self) -> Vec<String> {
-        if !self.page_open {
-            return Vec::new();
-        }
         let Some(g) = self.graph.as_ref() else { return Vec::new() };
-        let mut ids: Vec<String> = g.friends.iter().chain(g.incoming.iter()).chain(g.outgoing.iter()).map(|u| u.id.clone()).collect();
+        let mut ids: Vec<String> = if self.page_open {
+            g.friends.iter().chain(g.incoming.iter()).chain(g.outgoing.iter()).map(|u| u.id.clone()).collect()
+        } else {
+            g.friends.iter().map(|u| u.id.clone()).collect()
+        };
         ids.sort();
         ids.dedup();
         ids.truncate(200);
@@ -280,31 +276,27 @@ fn paint_search(p: &Painter, c: Pos2, sz: f32, col: Color32) {
     p.line_segment([pos2(c.x + r * 0.45, c.y + r * 0.45), pos2(c.x + r * 1.25, c.y + r * 1.25)], st);
 }
 
-fn paint_person_remove(p: &Painter, c: Pos2, sz: f32, col: Color32) {
-    let s = sz * 0.48;
-    let st = Stroke::new(1.4_f32, col);
-    p.circle_stroke(pos2(c.x - s * 0.25, c.y - s * 0.35), s * 0.32, st);
-    p.add(egui::Shape::line(
-        vec![
-            pos2(c.x - s * 0.82, c.y + s * 0.72),
-            pos2(c.x - s * 0.62, c.y + s * 0.22),
-            pos2(c.x + s * 0.12, c.y + s * 0.22),
-            pos2(c.x + s * 0.28, c.y + s * 0.72),
-        ],
-        st,
-    ));
-    p.line_segment([pos2(c.x + s * 0.35, c.y - s * 0.15), pos2(c.x + s * 0.85, c.y - s * 0.15)], st);
-}
-
-fn paint_block(p: &Painter, c: Pos2, sz: f32, col: Color32) {
-    let r = sz * 0.36;
-    let st = Stroke::new(1.5_f32, col);
-    p.circle_stroke(c, r, st);
-    let d = r * 0.7;
-    p.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], st);
-}
-
 type IconFn = fn(&Painter, Pos2, f32, Color32);
+
+// Os icones do site (react-icons/md), 14 px como `h-3.5 w-3.5`.
+fn md_check(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_check", crate::ui::svg_icon::MD_CHECK, c, sz, col);
+}
+fn md_close(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_close", crate::ui::svg_icon::MD_CLOSE, c, sz, col);
+}
+fn md_person_remove(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_person_remove", crate::ui::svg_icon::MD_PERSON_REMOVE, c, sz, col);
+}
+fn md_block(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_block", crate::ui::svg_icon::MD_BLOCK, c, sz, col);
+}
+fn md_call(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_call", crate::ui::svg_icon::MD_CALL, c, sz, col);
+}
+fn md_chat_bubble(p: &Painter, c: Pos2, sz: f32, col: Color32) {
+    crate::ui::svg_icon::paint(p, "md_chat_bubble_outline", crate::ui::svg_icon::MD_CHAT_BUBBLE_OUTLINE, c, sz, col);
+}
 
 #[derive(Clone, Copy)]
 enum Tone {
@@ -314,6 +306,8 @@ enum Tone {
     Light,
     /// `border-zinc-700 text-zinc-400`
     Outline,
+    /// "Ligar": `border-emerald-500/40 text-emerald-400 hover:bg-emerald-950/40`
+    Call,
 }
 
 /// O `ACTION` do site: `px-2.5 py-1.5 text-xs rounded-lg`, icone 14 px.
@@ -331,6 +325,11 @@ fn action_button(ui: &mut egui::Ui, label: &str, icon: IconFn, tone: Tone, disab
             Stroke::new(1.0_f32, BORDER_STRONG),
             TEXT_SECONDARY,
         ),
+        Tone::Call => (
+            if hovered { Color32::from_rgba_unmultiplied(2, 44, 34, 102) } else { Color32::TRANSPARENT },
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 102)),
+            Color32::from_rgb(52, 211, 153),
+        ),
     };
     let alpha = if disabled { 0.5 } else { 1.0 };
     let p = ui.painter();
@@ -344,14 +343,13 @@ fn action_button(ui: &mut egui::Ui, label: &str, icon: IconFn, tone: Tone, disab
     }
 }
 
-/// `DisplayUserName`: nome (cor da loja), selo verificado e a etiqueta BOT.
+/// `DisplayUserName`: nome (cor/gradiente/glow da loja), selo verificado e a etiqueta BOT.
 fn display_name(ui: &mut egui::Ui, user: &SocialUser, size: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let color = resolve_name_color_rgb(user.name_color.as_deref())
-            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-            .unwrap_or(ZINC_100);
-        ui.add(egui::Label::new(RichText::new(&user.display_name).size(size).color(color).semibold()).truncate());
+        let font = FontId::new(size, egui::FontFamily::Name(crate::ui::theme::SEMIBOLD.into()));
+        let (job, _) = icons::styled_name_layout_job(&user.display_name, font, user.name_color.as_deref(), ZINC_100);
+        ui.add(egui::Label::new(job).truncate());
         if let Some(tone) = verified_badge_tone(&user.flags) {
             let (r, _) = ui.allocate_exact_size(vec2(13.0, 14.0), Sense::hover());
             icons::paint_verified_seal(ui.painter(), r.center(), 5.6, tone);
@@ -365,7 +363,7 @@ fn display_name(ui: &mut egui::Ui, user: &SocialUser, size: f32) {
     });
 }
 
-fn presence_color(state: &str) -> Option<Color32> {
+pub fn presence_color(state: &str) -> Option<Color32> {
     match state {
         "online" => Some(PRESENCE_ONLINE),
         "away" => Some(PRESENCE_AWAY),
@@ -374,7 +372,7 @@ fn presence_color(state: &str) -> Option<Color32> {
     }
 }
 
-fn presence_label(state: &str) -> &'static str {
+pub fn presence_label(state: &str) -> &'static str {
     match state {
         "online" => "Online",
         "away" => "Ausente",
@@ -400,8 +398,9 @@ fn user_row(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(tex) = avatar {
+                    let (is_sq, _) = icons::parse_avatar_fragments(user.avatar_url.as_deref());
                     let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                    icons::paint_circular_avatar(ui.painter(), r, tex, Stroke::new(1.0_f32, BORDER_SUBTLE));
+                    icons::paint_avatar_shaped_and_decorated(ui.painter(), r, tex, is_sq, None, Stroke::new(1.0_f32, BORDER_SUBTLE));
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -447,7 +446,8 @@ fn section(ui: &mut egui::Ui, title: &str, count: usize, empty: &str, rows: impl
 #[derive(Clone)]
 enum Click {
     Act(String, SocialAction),
-    Message(String),
+    Message(String, String),
+    Call(String, String),
 }
 
 /// A pagina "Amigos" no lugar da tela inicial. Devolve `false` quando a pessoa volta.
@@ -457,8 +457,12 @@ pub fn render_friends_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Cont
         return;
     };
     let Some(graph) = app.amigos.as_ref().map(|s| s.graph.clone()) else { return };
-    // Avatares so para quem tem foto (a pagina do site nao mostra foto nos amigos; o
-    // dialogo de busca mostra, e e la que eles sao carregados).
+    let mut page_avatars: HashMap<String, Option<egui::TextureId>> = HashMap::new();
+    if let Some(ref g) = graph {
+        for u in g.incoming.iter().chain(g.friends.iter()).chain(g.outgoing.iter()).chain(g.blocked.iter()) {
+            page_avatars.entry(u.id.clone()).or_insert_with(|| app.resolve_and_load_avatar(u.avatar_url.as_deref()));
+        }
+    }
     let mut clicks: Vec<Click> = Vec::new();
     let mut back = false;
     let mut open_add = false;
@@ -525,11 +529,11 @@ pub fn render_friends_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Cont
 
                         section(ui, "Pedidos recebidos", g.incoming.len(), "Nenhum pedido esperando por você.", |ui| {
                             for u in &g.incoming {
-                                user_row(ui, u, presence.get(&u.id), None, |ui| {
-                                    if action_button(ui, "Recusar", icons::paint_close_x, Tone::Outline, is_busy(&u.id)) {
+                                user_row(ui, u, presence.get(&u.id), page_avatars.get(&u.id).copied().flatten(), |ui| {
+                                    if action_button(ui, "Recusar", md_close, Tone::Outline, is_busy(&u.id)) {
                                         clicks.push(Click::Act(u.id.clone(), SocialAction::Remove));
                                     }
-                                    if action_button(ui, "Aceitar", paint_check, Tone::Primary, is_busy(&u.id)) {
+                                    if action_button(ui, "Aceitar", md_check, Tone::Primary, is_busy(&u.id)) {
                                         clicks.push(Click::Act(u.id.clone(), SocialAction::Accept));
                                     }
                                 });
@@ -537,20 +541,24 @@ pub fn render_friends_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Cont
                         });
                         section(ui, "Seus amigos", g.friends.len(), "Você ainda não tem amigos aqui.", |ui| {
                             for u in &g.friends {
-                                user_row(ui, u, presence.get(&u.id), None, |ui| {
-                                    if action_button(ui, "Remover", paint_person_remove, Tone::Outline, is_busy(&u.id)) {
+                                user_row(ui, u, presence.get(&u.id), page_avatars.get(&u.id).copied().flatten(), |ui| {
+                                    // Site, da esquerda para a direita: Ligar, Mensagem, Remover.
+                                    if action_button(ui, "Remover", md_person_remove, Tone::Outline, is_busy(&u.id)) {
                                         clicks.push(Click::Act(u.id.clone(), SocialAction::Remove));
                                     }
-                                    if messages && action_button(ui, "Mensagem", icons::paint_chat_bubble, Tone::Outline, false) {
-                                        clicks.push(Click::Message(u.id.clone()));
+                                    if messages && action_button(ui, "Mensagem", md_chat_bubble, Tone::Outline, false) {
+                                        clicks.push(Click::Message(u.id.clone(), u.display_name.clone()));
+                                    }
+                                    if messages && action_button(ui, "Ligar", md_call, Tone::Call, is_busy(&u.id)) {
+                                        clicks.push(Click::Call(u.id.clone(), u.display_name.clone()));
                                     }
                                 });
                             }
                         });
                         section(ui, "Pedidos enviados", g.outgoing.len(), "Nenhum pedido enviado.", |ui| {
                             for u in &g.outgoing {
-                                user_row(ui, u, presence.get(&u.id), None, |ui| {
-                                    if action_button(ui, "Cancelar", icons::paint_close_x, Tone::Outline, is_busy(&u.id)) {
+                                user_row(ui, u, presence.get(&u.id), page_avatars.get(&u.id).copied().flatten(), |ui| {
+                                    if action_button(ui, "Cancelar", md_close, Tone::Outline, is_busy(&u.id)) {
                                         clicks.push(Click::Act(u.id.clone(), SocialAction::Remove));
                                     }
                                 });
@@ -558,8 +566,8 @@ pub fn render_friends_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Cont
                         });
                         section(ui, "Bloqueados", g.blocked.len(), "Ninguém bloqueado.", |ui| {
                             for u in &g.blocked {
-                                user_row(ui, u, None, None, |ui| {
-                                    if action_button(ui, "Desbloquear", paint_block, Tone::Outline, is_busy(&u.id)) {
+                                user_row(ui, u, None, page_avatars.get(&u.id).copied().flatten(), |ui| {
+                                    if action_button(ui, "Desbloquear", md_block, Tone::Outline, is_busy(&u.id)) {
                                         clicks.push(Click::Act(u.id.clone(), SocialAction::Unblock));
                                     }
                                 });
@@ -578,7 +586,8 @@ pub fn render_friends_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Cont
                     st.act(&token, ctx, &id, action, false);
                 }
             }
-            Click::Message(id) => open_direct_message(app, &id),
+            Click::Message(id, name) => open_direct_message(app, &id, &name),
+            Click::Call(id, name) => start_call(app, &id, &name),
         }
     }
     if let Some(st) = app.amigos.as_mut() {
@@ -643,12 +652,47 @@ fn render_logged_out_page(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Conte
     }
 }
 
-/// "Mensagem" so aparece com a modificacao de mensagens diretas instalada.
-pub fn can_message(_app: &crate::app::GoLiveLiteApp) -> bool {
-    false
+/// "Ligar" e "Mensagem" so aparecem com a modificacao de mensagens diretas instalada
+/// (sem ela o Lite nao tem a janela de mensagens nem chamadas).
+pub fn can_message(app: &crate::app::GoLiveLiteApp) -> bool {
+    #[cfg(feature = "mod_mensagens")]
+    {
+        app.has_modification(crate::config::MOD_MENSAGENS)
+    }
+    #[cfg(not(feature = "mod_mensagens"))]
+    {
+        let _ = app;
+        false
+    }
 }
 
-fn open_direct_message(_app: &mut crate::app::GoLiveLiteApp, _user_id: &str) {}
+/// `openDirectMessages(user.id)` do site.
+pub fn open_direct_message(app: &mut crate::app::GoLiveLiteApp, user_id: &str, name: &str) {
+    #[cfg(feature = "mod_mensagens")]
+    {
+        let tok = app.config.account_token.clone();
+        let ctx = app.egui_ctx.clone();
+        app.dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+            .open_dm_with(user_id, name, tok, &ctx);
+    }
+    #[cfg(not(feature = "mod_mensagens"))]
+    let _ = (app, user_id, name);
+}
+
+/// `startCall(user.id)` do site; uma recusa aparece no aviso vermelho da pagina.
+pub fn start_call(app: &mut crate::app::GoLiveLiteApp, user_id: &str, name: &str) {
+    #[cfg(feature = "mod_mensagens")]
+    {
+        let tok = app.config.account_token.clone();
+        let ctx = app.egui_ctx.clone();
+        app.dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+            .start_call_to(user_id, name, tok, &ctx);
+    }
+    #[cfg(not(feature = "mod_mensagens"))]
+    let _ = (app, user_id, name);
+}
 
 /// Dialogo "Adicionar amigo" (`AddFriendDialog`): busca por nome de usuario com atraso de 300 ms.
 pub fn render_add_friend_dialog(app: &mut crate::app::GoLiveLiteApp, ctx: &egui::Context) {
@@ -811,8 +855,13 @@ pub fn render_add_friend_dialog(app: &mut crate::app::GoLiveLiteApp, ctx: &egui:
     }
 }
 
-/// O botao de amizade do cartao de perfil (`SocialActions`): o verbo que se aplica agora.
+pub use crate::ui::theme::{social_button, SocialStyle};
+
+/// A parte de amizade do `SocialActions` (Adicionar / Aceitar + Recusar / Cancelar pedido /
+/// Desfazer amizade / Desbloquear, e Bloquear no fim). Desenha na linha do chamador, que ja
+/// e um `horizontal_wrapped` com "Mensagem" e "Ligar" antes, como no site.
 pub fn render_profile_friend_action(app: &mut crate::app::GoLiveLiteApp, ui: &mut egui::Ui, user_id: &str) {
+    use crate::ui::svg_icon as sv;
     let Some(token) = app.config.account_token.clone() else { return };
     if app.logged_account.as_ref().is_some_and(|a| a.id == user_id) {
         return;
@@ -821,53 +870,50 @@ pub fn render_profile_friend_action(app: &mut crate::app::GoLiveLiteApp, ui: &mu
     let Some(st) = app.amigos.as_mut() else { return };
     let busy = st.busy_id.as_deref() == Some(user_id);
     let mut click = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        match st.relationship_with(user_id) {
-            FriendState::Unknown => {}
-            FriendState::None => {
-                if action_button(ui, "Adicionar", icons::paint_user_plus, Tone::Light, busy) {
-                    click = Some(SocialAction::Add);
-                }
-            }
-            FriendState::Incoming => {
-                if action_button(ui, "Aceitar", paint_check, Tone::Primary, busy) {
-                    click = Some(SocialAction::Accept);
-                }
-                if action_button(ui, "Recusar", icons::paint_close_x, Tone::Outline, busy) {
-                    click = Some(SocialAction::Remove);
-                }
-            }
-            FriendState::Outgoing => {
-                if action_button(ui, "Cancelar pedido", icons::paint_close_x, Tone::Outline, busy) {
-                    click = Some(SocialAction::Remove);
-                }
-            }
-            FriendState::Friends => {
-                if action_button(ui, "Desfazer amizade", paint_person_remove, Tone::Outline, busy) {
-                    click = Some(SocialAction::Remove);
-                }
-            }
-            FriendState::Blocked => {
-                if action_button(ui, "Desbloquear", paint_block, Tone::Outline, busy) {
-                    click = Some(SocialAction::Unblock);
-                }
+    let rel = st.relationship_with(user_id);
+    match rel {
+        FriendState::Unknown => {}
+        FriendState::None => {
+            if social_button(ui, "Adicionar", ("md_person_add", sv::MD_PERSON_ADD), SocialStyle::Light, busy) {
+                click = Some(SocialAction::Add);
             }
         }
-        // "Bloquear" fica ao lado do verbo principal (no site, dentro de "Opções").
-        if !matches!(st.relationship_with(user_id), FriendState::Unknown | FriendState::Blocked)
-            && action_button(ui, "Bloquear", paint_block, Tone::Outline, busy)
-        {
-            click = Some(SocialAction::Block);
+        FriendState::Incoming => {
+            if social_button(ui, "Aceitar", ("md_check", sv::MD_CHECK), SocialStyle::Primary, busy) {
+                click = Some(SocialAction::Accept);
+            }
+            if social_button(ui, "Recusar", ("md_close", sv::MD_CLOSE), SocialStyle::Outline, busy) {
+                click = Some(SocialAction::Remove);
+            }
         }
-    });
+        FriendState::Outgoing => {
+            if social_button(ui, "Cancelar pedido", ("md_close", sv::MD_CLOSE), SocialStyle::Muted, busy) {
+                click = Some(SocialAction::Remove);
+            }
+        }
+        FriendState::Friends => {
+            if social_button(ui, "Desfazer amizade", ("md_person_remove", sv::MD_PERSON_REMOVE), SocialStyle::Outline, busy) {
+                click = Some(SocialAction::Remove);
+            }
+        }
+        FriendState::Blocked => {
+            if social_button(ui, "Desbloquear", ("md_block", sv::MD_BLOCK), SocialStyle::Outline, busy) {
+                click = Some(SocialAction::Unblock);
+            }
+        }
+    }
+    if !matches!(rel, FriendState::Unknown | FriendState::Blocked)
+        && social_button(ui, "Bloquear", ("md_block", sv::MD_BLOCK), SocialStyle::Danger, busy)
+    {
+        click = Some(SocialAction::Block);
+    }
     if let Some(action) = click {
         st.act(&token, &ctx, user_id, action, false);
     }
 }
 
-/// Uma pessoa pendente vira item do menu: "Amigos" com o numero de pedidos.
-pub fn incoming_badge(app: &crate::app::GoLiveLiteApp) -> usize {
-    app.amigos.as_ref().map_or(0, |s| s.incoming_count())
+/// Se a pessoa esta bloqueada (o site so mostra "Desbloquear" nesse caso).
+pub fn is_blocked(app: &crate::app::GoLiveLiteApp, user_id: &str) -> bool {
+    app.amigos.as_ref().is_some_and(|st| matches!(st.relationship_with(user_id), FriendState::Blocked))
 }
 

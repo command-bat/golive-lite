@@ -2,6 +2,8 @@
 
 mod look;
 mod mods_panel;
+#[path = "../../src/rtss.rs"]
+mod rtss;
 
 use flate2::read::ZlibDecoder;
 use std::ffi::c_void;
@@ -153,7 +155,21 @@ const IDC_P5_DESC: usize = 601;
 
 /// Modificações que o executavel "mods" ja traz compiladas. Sao as unicas aceitas sem internet
 /// (para manter as de quem ja tinha instalado) e por `--mods=` quando o catalogo nao carregou.
-const BUILTIN_MODS: &[&str] = &["ferramentas", "permissoes_chamada", "perfil", "amigos"];
+const BUILTIN_MODS: &[&str] = &[
+    "ferramentas",
+    "permissoes_chamada",
+    "perfil",
+    "amigos",
+    "mensagens",
+    "grupos",
+    "temas",
+    "loja",
+    "paginas_golive",
+    "gravacao",
+    "midia_sala",
+    "controle_remoto",
+    "chat_avancado",
+];
 
 /// API do Go Live: o catalogo de modificacoes vem dela (o admin cria/edita/desativa sem
 /// precisar de um setup novo). `GOLIVE_LITE_API_BASE` troca o servidor para testes.
@@ -272,6 +288,44 @@ struct Catalog {
 }
 
 static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+/// Versao que de fato foi gravada (a mais nova baixada, ou a embutida). Vai para o
+/// "Aplicativos instalados" do Windows no lugar da versao do setup.
+static INSTALLED_VERSION: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_installed_version(v: &str) {
+    if let Ok(mut g) = INSTALLED_VERSION.lock() {
+        *g = v.trim().trim_start_matches(['v', 'V']).to_string();
+    }
+}
+
+fn installed_version() -> String {
+    INSTALLED_VERSION
+        .lock()
+        .ok()
+        .filter(|g| !g.is_empty())
+        .map(|g| g.clone())
+        .unwrap_or_else(|| APP_VERSION.to_string())
+}
+
+/// Reserva quando a API do Go Live nao responde: a ultima release publicada no GitHub
+/// (`releases/latest` ignora rascunho e pre-release, como o app). Devolve (url, sums_base, versao).
+fn github_latest_target(artifact_name: &str) -> Option<(String, String, String)> {
+    let repo = GITHUB_REPO.map(str::trim).filter(|r| r.split('/').count() == 2)?;
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let raw = winhttp_download_bytes_with_timeout(5_000, &url, &mut |_, _| {}).ok()?;
+    let v = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.trim().to_string();
+    let has_asset = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| a.iter().any(|x| x.get("name").and_then(|n| n.as_str()) == Some(artifact_name)));
+    if tag.is_empty() || !has_asset {
+        return None;
+    }
+    let base = format!("https://github.com/{}/releases/download/{}", repo, tag);
+    let ver = tag.trim_start_matches(['v', 'V']).to_string();
+    Some((build_download_artifact_url(&base, artifact_name), base, ver))
+}
 
 fn is_valid_mod_id(id: &str) -> bool {
     (2..=40).contains(&id.len())
@@ -318,23 +372,55 @@ fn parse_remote_catalog(raw: &[u8]) -> Option<Vec<ModEntry>> {
 }
 
 /// Repositorio do GitHub das releases (definido no build, como no app).
-const GITHUB_REPO: Option<&str> = option_env!("GOLIVE_LITE_GITHUB_REPO");
+const GITHUB_REPO: Option<&str> = match option_env!("GOLIVE_LITE_GITHUB_REPO") {
+    Some(r) if !r.is_empty() => Some(r),
+    _ => Some("command-bat/golive-lite"),
+};
 
-/// O catalogo vem da ultima release do GitHub (`modifications.json`, publicado junto com os
-/// executaveis); a API do Go Live fica como reserva.
+/// Le um `modifications.json` de catalogo ao lado do instalador (ex.: `dist/` ou `dist/release/`
+/// durante testes locais antes de publicar a release no GitHub ou cadastrar no admin).
+fn read_adjacent_catalog() -> Option<Vec<ModEntry>> {
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("modifications.json");
+    let raw = fs::read(path).ok()?;
+    parse_remote_catalog(&raw).filter(|mods| !mods.is_empty())
+}
+
+fn merge_adjacent_catalog(mut mods: Vec<ModEntry>) -> Vec<ModEntry> {
+    if let Some(adj) = read_adjacent_catalog() {
+        for m in adj {
+            if !mods.iter().any(|existing| existing.id == m.id) {
+                mods.push(m);
+            }
+        }
+    }
+    mods
+}
+
+/// O catalogo vem da API do Go Live, que junta o `modifications.json` da ultima release do
+/// GitHub com o que o admin mudou (desativar, renomear). Se a API falhar, le o GitHub direto.
+/// Se houver um `modifications.json` de catalogo ao lado do setup (build/teste local), mescla
+/// quaisquer modificacoes novas que ainda nao subiram para a release/API.
 fn fetch_remote_catalog() -> Option<Vec<ModEntry>> {
+    let url = format!("{}/lite/modifications", lite_api_base());
+    if let Some(mods) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {})
+        .ok()
+        .and_then(|raw| parse_remote_catalog(&raw))
+        .filter(|mods| !mods.is_empty())
+    {
+        return Some(merge_adjacent_catalog(mods));
+    }
     if let Some(repo) = GITHUB_REPO.map(str::trim).filter(|r| r.split('/').count() == 2) {
         let url = format!("https://github.com/{}/releases/latest/download/modifications.json", repo);
         if let Some(mods) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {})
             .ok()
             .and_then(|raw| parse_remote_catalog(&raw))
+            .filter(|mods| !mods.is_empty())
         {
-            return Some(mods);
+            return Some(merge_adjacent_catalog(mods));
         }
     }
-    let url = format!("{}/lite/modifications", lite_api_base());
-    let raw = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {}).ok()?;
-    parse_remote_catalog(&raw)
+    read_adjacent_catalog()
 }
 
 /// O catalogo (buscado uma vez; bloqueia no maximo ~4s se ainda estiver buscando).
@@ -1694,6 +1780,8 @@ fn write_modifications_state(
                 "id": id,
                 "name": name,
                 "version": entry.map(|e| e.version.as_str()).unwrap_or(APP_VERSION),
+                "fileName": entry.and_then(|e| e.file_name.as_deref()),
+                "sha256": entry.and_then(|e| e.sha256.as_deref()),
                 "installed": true,
             });
             let json = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
@@ -1730,6 +1818,23 @@ fn write_modifications_state(
         )
     })?;
     Ok(())
+}
+
+fn is_remote_version_newer(remote: &str, local: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let mut it = s.trim().trim_start_matches(['v', 'V']).split('.');
+        let ma = it.next()?.parse::<u64>().ok()?;
+        let mi = it.next().unwrap_or("0").parse::<u64>().ok()?;
+        let pa = it
+            .next()
+            .unwrap_or("0")
+            .split(['-', '+'])
+            .next()?
+            .parse::<u64>()
+            .ok()?;
+        Some((ma, mi, pa))
+    };
+    matches!((parse(remote), parse(local)), (Some(r), Some(l)) if r > l)
 }
 
 fn perform_core_files_install(
@@ -1780,55 +1885,156 @@ fn perform_core_files_install(
                 .filter(|s| !s.is_empty())
         });
 
-    let raw_exe = if embedded_raw.is_empty() {
-        let base_url = base_url_opt.ok_or_else(|| {
-            format!(
-                "Este instalador online precisa de URL de download (GOLIVE_LITE_MODS_BASE_URL) para obter {}.",
-                artifact_name
+    let query_api_target = || -> Option<(String, Option<String>, Option<String>, Option<String>)> {
+        let api_ver_url = format!("{}/lite/version", lite_api_base());
+        let raw = winhttp_download_bytes_with_timeout(5_000, &api_ver_url, &mut |_, _| {}).ok()?;
+        let v = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+        let ver = v.get("version").and_then(|x| x.as_str()).map(str::to_string);
+        let is_mods = matches!(payload_kind, PayloadKind::Mods);
+        let dl = if is_mods {
+            v.get("modsDownloadUrl")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("downloadUrl").and_then(|x| x.as_str()))
+        } else {
+            v.get("downloadUrl").and_then(|x| x.as_str())
+        }?;
+        let sha = if is_mods {
+            v.get("modsSha256")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("sha256").and_then(|x| x.as_str()))
+        } else {
+            v.get("sha256").and_then(|x| x.as_str())
+        };
+        if dl.starts_with("https://") {
+            Some((dl.to_string(), sha.map(|s| s.to_ascii_lowercase()), None, ver))
+        } else {
+            None
+        }
+    };
+    // O setup e um so (sem versao no nome): mesmo um baixado ha meses sempre instala o
+    // executavel mais novo. API do Go Live primeiro; se ela cair, a ultima release do GitHub.
+    let query_api_target = || {
+        query_api_target().or_else(|| {
+            github_latest_target(artifact_name).map(|(dl, base, ver)| (dl, None, Some(base), Some(ver)))
+        })
+    };
+
+    let newer_remote_core = if !embedded_raw.is_empty() && base_url_opt.is_none() {
+        query_api_target().filter(|(_, _, _, ver)| {
+            ver.as_deref()
+                .is_some_and(|rv| is_remote_version_newer(rv, APP_VERSION))
+        })
+    } else {
+        None
+    };
+
+    let raw_exe = if embedded_raw.is_empty() || newer_remote_core.is_some() {
+        let (url, api_sha256, sums_base_url) = if let Some((dl, sha, sb, ver)) = newer_remote_core {
+            if let Some(ref rv) = ver {
+                set_installed_version(rv);
+                progress(
+                    16,
+                    "Nova versao encontrada online...",
+                    &format!("Atualizando para v{} durante a instalacao...", rv),
+                );
+            }
+            (dl, sha, sb)
+        } else if let Some(ref base_url) = base_url_opt {
+            (
+                build_download_artifact_url(base_url, artifact_name),
+                None,
+                Some(base_url.clone()),
             )
-        })?;
-        let url = build_download_artifact_url(&base_url, artifact_name);
+        } else {
+            let api_target = query_api_target().map(|(dl, sha, sb, ver)| {
+                if let Some(rv) = ver {
+                    set_installed_version(&rv);
+                }
+                (dl, sha, sb)
+            });
+            if let Some(found) = api_target {
+                found
+            } else {
+                let repo = GITHUB_REPO
+                    .map(str::trim)
+                    .filter(|r| r.split('/').count() == 2)
+                    .ok_or_else(|| {
+                        format!(
+                            "Este instalador online precisa de URL de download (GOLIVE_LITE_MODS_BASE_URL ou repositorio GitHub) para obter {}.",
+                            artifact_name
+                        )
+                    })?;
+                let gh_base = format!("https://github.com/{}/releases/latest/download", repo);
+                (
+                    build_download_artifact_url(&gh_base, artifact_name),
+                    None,
+                    Some(gh_base),
+                )
+            }
+        };
         progress(
             20,
             "Baixando arquivos selecionados...",
             &format!("Baixando {} ({})...", url, payload_label),
         );
-        let downloaded = winhttp_download_bytes(&url, &mut |done, total| {
+        let download_res = winhttp_download_bytes(&url, &mut |done, total| {
             let pct = if let Some(tot) = total.filter(|&t| t > 0) {
                 20 + ((done as u64 * 35) / tot).min(35) as u32
             } else {
                 35
             };
             progress(pct, "Baixando arquivos selecionados...", "");
-        })?;
-        if let Ok(sums_bytes) = winhttp_download_bytes(
-            &build_download_artifact_url(&base_url, "SHA256SUMS.txt"),
-            &mut |_, _| {},
-        ) {
-            let sums_txt = String::from_utf8_lossy(&sums_bytes);
-            if let Some(expected_hash) = sums_txt.lines().find_map(|line| {
-                let mut parts = line.split_whitespace();
-                let hash = parts.next()?;
-                let name = parts.next()?.trim_start_matches('*');
-                if name.eq_ignore_ascii_case(artifact_name) {
-                    Some(hash.to_ascii_lowercase())
-                } else {
-                    None
-                }
-            }) {
-                let got_hash = sha256_hex(&downloaded);
-                if got_hash != expected_hash {
-                    return Err(format!(
-                        "Falha na verificacao SHA-256 de {}: esperado {}, obtido {}.",
-                        artifact_name, expected_hash, got_hash
-                    ));
-                }
+        });
+        let downloaded = match download_res {
+            Ok(bytes) => bytes,
+            Err(_) if !embedded_raw.is_empty() => {
+                // Sem rede no meio do download: volta para a versao embutida.
+                set_installed_version(APP_VERSION);
                 progress(
-                    56,
-                    "Verificando integridade...",
-                    &format!("SHA-256 verificado para {}.", artifact_name),
+                    24,
+                    "Usando binario offline embutido...",
+                    "Sem acesso a versao nova online; usando binario embutido.",
                 );
+                embedded_raw.clone()
             }
+            Err(e) => return Err(e),
+        };
+        let expected_hash = if downloaded == embedded_raw && !embedded_raw.is_empty() {
+            None
+        } else {
+            api_sha256.or_else(|| {
+                let sums_base = sums_base_url.as_deref()?;
+                let sums_bytes = winhttp_download_bytes(
+                    &build_download_artifact_url(sums_base, "SHA256SUMS.txt"),
+                    &mut |_, _| {},
+                )
+                .ok()?;
+                let sums_txt = String::from_utf8_lossy(&sums_bytes);
+                sums_txt.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let hash = parts.next()?;
+                    let name = parts.next()?.trim_start_matches('*');
+                    if name.eq_ignore_ascii_case(artifact_name) {
+                        Some(hash.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        if let Some(expected_hash) = expected_hash {
+            let got_hash = sha256_hex(&downloaded);
+            if got_hash != expected_hash {
+                return Err(format!(
+                    "Falha na verificacao SHA-256 de {}: esperado {}, obtido {}.",
+                    artifact_name, expected_hash, got_hash
+                ));
+            }
+            progress(
+                56,
+                "Verificando integridade...",
+                &format!("SHA-256 verificado para {}.", artifact_name),
+            );
         }
         downloaded
     } else {
@@ -1931,6 +2137,13 @@ fn finalize_install_preferences(
 ) -> Result<PathBuf, String> {
     let target_exe = opts.install_dir.join("golive-lite.exe");
     let unins_exe = opts.install_dir.join("unins000.exe");
+    // Com RivaTuner na maquina, o app fica fora do overlay de FPS dele (pode pedir o UAC uma
+    // vez). Sem RTSS, nao faz nada.
+    if !opts.no_registry {
+        if let Ok(me) = std::env::current_exe() {
+            let _ = rtss::ensure_excluded(&me);
+        }
+    }
     // Remove qualquer pasta residual de logs em instalacoes antigas
     for old_logs in [
         opts.install_dir.join("logs"),
@@ -1997,7 +2210,7 @@ fn finalize_install_preferences(
         let uninstall_cmd = format!("\"{}\" --uninstall", unins_exe.display());
         reg_delete_key(LEGACY_UNINSTALL_SUBKEY);
         reg_set_string(UNINSTALL_SUBKEY, "DisplayName", APP_DISPLAY_NAME)?;
-        reg_set_string(UNINSTALL_SUBKEY, "DisplayVersion", APP_VERSION)?;
+        reg_set_string(UNINSTALL_SUBKEY, "DisplayVersion", &installed_version())?;
         reg_set_string(UNINSTALL_SUBKEY, "Publisher", "Go Live")?;
         reg_set_string(
             UNINSTALL_SUBKEY,
@@ -3379,6 +3592,10 @@ fn run_wizard_gui(mut opts: SetupOptions) -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Aberto como administrador so para excluir o app do RivaTuner (ver src/rtss.rs).
+    if args.iter().any(|a| a == rtss::ELEVATED_FLAG) {
+        std::process::exit(rtss::run_elevated_mode());
+    }
     let cur_exe = std::env::current_exe().ok();
     let opts = parse_setup_args(&args, cur_exe.as_deref());
 
@@ -3559,6 +3776,10 @@ mod tests {
             super::sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert!(super::is_remote_version_newer("0.1.3", "0.1.2"));
+        assert!(super::is_remote_version_newer("v0.2.0", "0.1.9"));
+        assert!(!super::is_remote_version_newer("0.1.2", "0.1.2"));
+        assert!(!super::is_remote_version_newer("0.1.1", "0.1.2"));
     }
 }
 

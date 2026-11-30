@@ -2,8 +2,9 @@
 //! Decodes PNG, JPEG, GIF, BMP, ICO, and WebP bytes to RGBA8 without external crates.
 
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICColorContext, IWICImagingFactory,
+    WICColorContextProfile, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
@@ -46,6 +47,9 @@ pub fn decode_image_to_rgba(
     if bytes.len() > 16 * 1024 * 1024 {
         return Err("imagem excede 16 MB".to_string());
     }
+    if is_svg_payload(bytes) {
+        return try_decode_svg_to_rgba(bytes, max_width, max_height);
+    }
 
     let _com = ComGuard::enter();
 
@@ -78,13 +82,25 @@ pub fn decode_image_to_rgba(
             return Err(format!("dimensoes de imagem invalidas: {orig_w}x{orig_h}"));
         }
 
+        // Com perfil de cor embutido (fotos de celular em Display P3, JPEG em Adobe RGB...),
+        // converte para sRGB como o navegador faz. Sem isso, a foto aparecia com o tom
+        // totalmente diferente do site. Sem perfil (ou se a conversao falhar), segue como esta.
+        let color_source: IWICBitmapSource = match to_srgb(&factory, &frame) {
+            Some(src) => src,
+            None => frame.cast().map_err(|e| format!("WIC cast frame falhou: {e}"))?,
+        };
+
         let converter = factory
             .CreateFormatConverter()
             .map_err(|e| format!("WIC CreateFormatConverter falhou: {e}"))?;
+        // Sempre para 32bppBGRA (o formato nativo do WIC, que todo decodificador e o conversor de
+        // perfil de cor sabem gerar) e a troca B<->R e feita aqui embaixo. Pedir 32bppRGBA direto
+        // falhava em parte das imagens (as que passam pelo perfil ICC): os canais nao eram
+        // trocados e o azul virava laranja.
         converter
             .Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppRGBA,
+                &color_source,
+                &GUID_WICPixelFormat32bppBGRA,
                 WICBitmapDitherTypeNone,
                 None,
                 0.0,
@@ -132,9 +148,134 @@ pub fn decode_image_to_rgba(
         source
             .CopyPixels(std::ptr::null(), stride, &mut rgba)
             .map_err(|e| format!("WIC CopyPixels falhou: {e}"))?;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
 
         Ok((target_w, target_h, rgba))
     }
+}
+
+/// Decodifica multiplos quadros de um GIF (ou imagem multi-frame) para RGBA8 usando WIC nativo.
+/// Retorna `Vec<(width, height, delay_ms, rgba)>`. Nao cria threads e limita quadros em RAM.
+pub fn decode_gif_frames_rgba(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_frames: usize,
+) -> Result<Vec<(u32, u32, u16, Vec<u8>)>, String> {
+    if bytes.is_empty() {
+        return Err("imagem vazia".to_string());
+    }
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("GIF excede 16 MB".to_string());
+    }
+    let _com = ComGuard::enter();
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC CoCreateInstance falhou: {e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC CreateStream falhou: {e}"))?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("WIC InitializeFromMemory falhou: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("WIC CreateDecoderFromStream falhou: {e}"))?;
+        let count = decoder
+            .GetFrameCount()
+            .map_err(|e| format!("WIC GetFrameCount falhou: {e}"))?;
+        let limit = (count as usize).min(max_frames.max(1));
+        let mut frames = Vec::with_capacity(limit);
+        let max_w = max_width.max(1);
+        let max_h = max_height.max(1);
+
+        for idx in 0..limit {
+            let Ok(frame) = decoder.GetFrame(idx as u32) else {
+                break;
+            };
+            let (mut ow, mut oh) = (0u32, 0u32);
+            if frame.GetSize(&mut ow, &mut oh).is_err() || ow == 0 || oh == 0 || ow > 4096 || oh > 4096 {
+                continue;
+            }
+            let Ok(color_src) = to_srgb(&factory, &frame)
+                .map(Ok)
+                .unwrap_or_else(|| frame.cast()) else { continue };
+            let Ok(converter) = factory.CreateFormatConverter() else { continue };
+            if converter
+                .Initialize(
+                    &color_src,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let (tw, th, source): (u32, u32, IWICBitmapSource) = if ow <= max_w && oh <= max_h {
+                let Ok(s) = converter.cast() else { continue };
+                (ow, oh, s)
+            } else {
+                let scale = (max_w as f64 / ow as f64).min(max_h as f64 / oh as f64);
+                let tw = ((ow as f64 * scale).round() as u32).max(1);
+                let th = ((oh as f64 * scale).round() as u32).max(1);
+                let Ok(scaler) = factory.CreateBitmapScaler() else { continue };
+                if scaler
+                    .Initialize(&converter, tw, th, WICBitmapInterpolationModeFant)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(s) = scaler.cast() else { continue };
+                (tw, th, s)
+            };
+            let stride = tw.saturating_mul(4);
+            let mut rgba = vec![0u8; (stride as usize).saturating_mul(th as usize)];
+            if source.CopyPixels(std::ptr::null(), stride, &mut rgba).is_err() {
+                continue;
+            }
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            frames.push((tw, th, 80u16, rgba));
+        }
+        if frames.is_empty() {
+            return Err("Nenhum quadro valido no GIF".to_string());
+        }
+        Ok(frames)
+    }
+}
+
+/// Aplica o perfil ICC embutido no quadro, levando as cores para sRGB (saida 32bppBGRA).
+/// `None` quando a imagem nao tem perfil ou o WIC nao conseguiu converter.
+unsafe fn to_srgb(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<IWICBitmapSource> {
+    let mut count = 0u32;
+    frame.GetColorContexts(&mut [], &mut count).ok()?;
+    if count == 0 || count > 8 {
+        return None;
+    }
+    let mut contexts: Vec<Option<IWICColorContext>> = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        contexts.push(Some(factory.CreateColorContext().ok()?));
+    }
+    let mut got = 0u32;
+    frame.GetColorContexts(&mut contexts, &mut got).ok()?;
+    let src_ctx = contexts.into_iter().take(got as usize).flatten().find(|c| {
+        c.GetType().map(|t| t == WICColorContextProfile).unwrap_or(false)
+    })?;
+    let dst_ctx = factory.CreateColorContext().ok()?;
+    dst_ctx.InitializeFromExifColorSpace(1).ok()?; // 1 = sRGB
+    let transform = factory.CreateColorTransformer().ok()?;
+    let source: IWICBitmapSource = frame.cast().ok()?;
+    transform
+        .Initialize(&source, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
+        .ok()?;
+    transform.cast().ok()
 }
 
 /// Faz center-crop quadrado e aplica mascara circular suave (anti-aliased) nos pixels RGBA8,
@@ -176,6 +317,26 @@ pub fn crop_and_mask_circle_rgba(width: u32, height: u32, rgba: &[u8]) -> (u32, 
                 out[di + 2] = rgba[si + 2];
                 out[di + 3] = rgba[si + 3];
             }
+        }
+    }
+    (side, side, out)
+}
+
+/// Faz center-crop quadrado com cantos arredondados suaves (para avatares `#shape=square`).
+pub fn crop_square_rgba(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return (width, height, rgba.to_vec());
+    }
+    let side = width.min(height);
+    let ox = (width - side) / 2;
+    let oy = (height - side) / 2;
+    let mut out = vec![0u8; (side as usize) * (side as usize) * 4];
+    for y in 0..side {
+        let sy = (oy + y) as usize;
+        for x in 0..side {
+            let si = (sy * width as usize + (ox + x) as usize) * 4;
+            let di = (y as usize * side as usize + x as usize) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
         }
     }
     (side, side, out)
@@ -378,9 +539,715 @@ pub fn read_clipboard_image_rgba() -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+fn is_svg_payload(bytes: &[u8]) -> bool {
+    let mut s = bytes;
+    if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        s = &s[3..];
+    }
+    let trimmed = s.iter().position(|&b| !b.is_ascii_whitespace()).map(|i| &s[i..]).unwrap_or(&[]);
+    let head = String::from_utf8_lossy(&trimmed[..trimmed.len().min(256)]).to_ascii_lowercase();
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+#[derive(Clone)]
+struct SvgGrad {
+    radial: bool,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    stops: Vec<(f32, [f32; 4])>,
+}
+
+#[derive(Clone)]
+enum SvgPaint {
+    None,
+    Solid([f32; 4]),
+    Grad(String),
+}
+
+fn parse_svg_color(raw: &str) -> Option<[f32; 4]> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "none" || t == "transparent" {
+        return None;
+    }
+    if let Some(hex) = t.strip_prefix('#') {
+        let hex = hex.trim();
+        let (r, g, b, a) = match hex.len() {
+            3 => (
+                u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
+                u8::from_str_radix(&hex[1..2], 16).ok()? * 17,
+                u8::from_str_radix(&hex[2..3], 16).ok()? * 17,
+                255,
+            ),
+            6 => (
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+                255,
+            ),
+            8 => (
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+                u8::from_str_radix(&hex[6..8], 16).ok()?,
+            ),
+            _ => return None,
+        };
+        return Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]);
+    }
+    if let Some(inner) = t.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
+        let p: Vec<f32> = inner.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect();
+        if p.len() >= 4 {
+            return Some([p[0] / 255.0, p[1] / 255.0, p[2] / 255.0, p[3].clamp(0.0, 1.0)]);
+        }
+    }
+    if let Some(inner) = t.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let p: Vec<f32> = inner.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect();
+        if p.len() >= 3 {
+            return Some([p[0] / 255.0, p[1] / 255.0, p[2] / 255.0, 1.0]);
+        }
+    }
+    let named = match t.as_str() {
+        "white" => [1.0, 1.0, 1.0, 1.0],
+        "black" => [0.0, 0.0, 0.0, 1.0],
+        "red" => [1.0, 0.0, 0.0, 1.0],
+        "green" => [0.0, 0.8, 0.2, 1.0],
+        "blue" => [0.0, 0.4, 1.0, 1.0],
+        "yellow" | "gold" => [1.0, 0.84, 0.0, 1.0],
+        "cyan" | "aqua" => [0.0, 1.0, 1.0, 1.0],
+        "magenta" => [1.0, 0.0, 1.0, 1.0],
+        "orange" => [1.0, 0.65, 0.0, 1.0],
+        "purple" => [0.6, 0.2, 0.9, 1.0],
+        "pink" => [1.0, 0.45, 0.75, 1.0],
+        "silver" | "gray" | "grey" => [0.75, 0.75, 0.8, 1.0],
+        _ => return None,
+    };
+    Some(named)
+}
+
+fn svg_attr<'a>(attrs: &'a [(&str, &str)], name: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
+}
+
+fn svg_f32(attrs: &[(&str, &str)], name: &str, default: f32) -> f32 {
+    let Some(raw) = svg_attr(attrs, name) else {
+        return default;
+    };
+    let s = raw.trim().trim_end_matches("px");
+    if let Some(pct) = s.strip_suffix('%') {
+        pct.trim().parse::<f32>().map(|v| v / 100.0).unwrap_or(default)
+    } else {
+        s.parse::<f32>().unwrap_or(default)
+    }
+}
+
+fn parse_svg_paint(raw: Option<&str>, opacity: f32, default_solid: Option<[f32; 4]>) -> SvgPaint {
+    let Some(r) = raw.map(str::trim) else {
+        return match default_solid {
+            Some(mut c) => {
+                c[3] *= opacity;
+                SvgPaint::Solid(c)
+            }
+            None => SvgPaint::None,
+        };
+    };
+    if r.eq_ignore_ascii_case("none") {
+        return SvgPaint::None;
+    }
+    if let Some(id) = r
+        .strip_prefix("url(#")
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+    {
+        return SvgPaint::Grad(id.to_string());
+    }
+    if let Some(mut c) = parse_svg_color(r) {
+        c[3] *= opacity;
+        SvgPaint::Solid(c)
+    } else {
+        SvgPaint::None
+    }
+}
+
+fn sample_grad(g: &SvgGrad, nx: f32, ny: f32, opacity: f32) -> [f32; 4] {
+    if g.stops.is_empty() {
+        return [1.0, 1.0, 1.0, opacity];
+    }
+    let t = if g.radial {
+        (((nx - g.cx).powi(2) + (ny - g.cy).powi(2)).sqrt() / g.r.max(0.01)).clamp(0.0, 1.0)
+    } else {
+        let dx = g.x2 - g.x1;
+        let dy = g.y2 - g.y1;
+        let len2 = (dx * dx + dy * dy).max(1e-4);
+        (((nx - g.x1) * dx + (ny - g.y1) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let mut prev = g.stops[0];
+    if t <= prev.0 {
+        return [prev.1[0], prev.1[1], prev.1[2], prev.1[3] * opacity];
+    }
+    for &st in &g.stops[1..] {
+        if t <= st.0 {
+            let k = ((t - prev.0) / (st.0 - prev.0).max(1e-5)).clamp(0.0, 1.0);
+            return [
+                prev.1[0] + (st.1[0] - prev.1[0]) * k,
+                prev.1[1] + (st.1[1] - prev.1[1]) * k,
+                prev.1[2] + (st.1[2] - prev.1[2]) * k,
+                (prev.1[3] + (st.1[3] - prev.1[3]) * k) * opacity,
+            ];
+        }
+        prev = st;
+    }
+    [prev.1[0], prev.1[1], prev.1[2], prev.1[3] * opacity]
+}
+
+fn blend_rgba(buf: &mut [u8], w: u32, x: u32, y: u32, src: [f32; 4], cov: f32) {
+    let sa = (src[3] * cov).clamp(0.0, 1.0);
+    if sa <= 0.002 {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let dr = buf[idx] as f32 / 255.0;
+    let dg = buf[idx + 1] as f32 / 255.0;
+    let db = buf[idx + 2] as f32 / 255.0;
+    let da = buf[idx + 3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-4 {
+        return;
+    }
+    let r = (src[0] * sa + dr * da * (1.0 - sa)) / out_a;
+    let g = (src[1] * sa + dg * da * (1.0 - sa)) / out_a;
+    let b = (src[2] * sa + db * da * (1.0 - sa)) / out_a;
+    buf[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    buf[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    buf[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    buf[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+fn eval_paint(paint: &SvgPaint, grads: &std::collections::HashMap<String, SvgGrad>, nx: f32, ny: f32, opacity: f32) -> [f32; 4] {
+    match paint {
+        SvgPaint::None => [0.0, 0.0, 0.0, 0.0],
+        SvgPaint::Solid(c) => *c,
+        SvgPaint::Grad(id) => grads
+            .get(id)
+            .map(|g| sample_grad(g, nx, ny, opacity))
+            .unwrap_or([1.0, 1.0, 1.0, opacity]),
+    }
+}
+
+fn dist_point_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-8 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0);
+    let qx = ax + t * dx;
+    let qy = ay + t * dy;
+    ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+}
+
+fn point_in_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = pts.len() - 1;
+    for i in 0..pts.len() {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        let intersect = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-9) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn parse_svg_path_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in d.chars() {
+        if ch.is_ascii_alphabetic() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            tokens.push(ch.to_string());
+        } else if ch == ',' || ch.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else if ch == '-' && !cur.is_empty() && !cur.ends_with(['e', 'E']) {
+            tokens.push(std::mem::take(&mut cur));
+            cur.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let mut out = Vec::new();
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let mut closed = false;
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut i = 0usize;
+    let mut cmd = '\0';
+    let next_f = |toks: &[String], idx: &mut usize| -> Option<f32> {
+        while *idx < toks.len() {
+            if toks[*idx].chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            if let Ok(v) = toks[*idx].parse::<f32>() {
+                *idx += 1;
+                return Some(v);
+            }
+            *idx += 1;
+        }
+        None
+    };
+
+    while i < tokens.len() {
+        if let Some(c) = tokens[i].chars().next().filter(|c| c.is_ascii_alphabetic() && tokens[i].len() == 1) {
+            cmd = c;
+            i += 1;
+            if cmd == 'Z' || cmd == 'z' {
+                closed = true;
+                if !pts.is_empty() {
+                    out.push((std::mem::take(&mut pts), true));
+                }
+                cx = sx;
+                cy = sy;
+                continue;
+            }
+        }
+        match cmd {
+            'M' | 'm' => {
+                let Some(x) = next_f(&tokens, &mut i) else { break };
+                let Some(y) = next_f(&tokens, &mut i) else { break };
+                if !pts.is_empty() {
+                    out.push((std::mem::take(&mut pts), std::mem::take(&mut closed)));
+                }
+                cx = if cmd == 'm' { cx + x } else { x };
+                cy = if cmd == 'm' { cy + y } else { y };
+                sx = cx;
+                sy = cy;
+                pts.push((cx, cy));
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+            }
+            'L' | 'l' => {
+                let Some(x) = next_f(&tokens, &mut i) else { break };
+                let Some(y) = next_f(&tokens, &mut i) else { break };
+                cx = if cmd == 'l' { cx + x } else { x };
+                cy = if cmd == 'l' { cy + y } else { y };
+                pts.push((cx, cy));
+            }
+            'H' | 'h' => {
+                let Some(x) = next_f(&tokens, &mut i) else { break };
+                cx = if cmd == 'h' { cx + x } else { x };
+                pts.push((cx, cy));
+            }
+            'V' | 'v' => {
+                let Some(y) = next_f(&tokens, &mut i) else { break };
+                cy = if cmd == 'v' { cy + y } else { y };
+                pts.push((cx, cy));
+            }
+            'Q' | 'q' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                ) else {
+                    break;
+                };
+                let (ax1, ay1, ax2, ay2) = if cmd == 'q' {
+                    (cx + x1, cy + y1, cx + x2, cy + y2)
+                } else {
+                    (x1, y1, x2, y2)
+                };
+                for s in 1..=8 {
+                    let t = s as f32 / 8.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * cx + 2.0 * mt * t * ax1 + t * t * ax2;
+                    let py = mt * mt * cy + 2.0 * mt * t * ay1 + t * t * ay2;
+                    pts.push((px, py));
+                }
+                cx = ax2;
+                cy = ay2;
+            }
+            'C' | 'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                ) else {
+                    break;
+                };
+                let (ax1, ay1, ax2, ay2, ax3, ay3) = if cmd == 'c' {
+                    (cx + x1, cy + y1, cx + x2, cy + y2, cx + x3, cy + y3)
+                } else {
+                    (x1, y1, x2, y2, x3, y3)
+                };
+                for s in 1..=10 {
+                    let t = s as f32 / 10.0;
+                    let mt = 1.0 - t;
+                    let px = mt * mt * mt * cx + 3.0 * mt * mt * t * ax1 + 3.0 * mt * t * t * ax2 + t * t * t * ax3;
+                    let py = mt * mt * mt * cy + 3.0 * mt * mt * t * ay1 + 3.0 * mt * t * t * ay2 + t * t * t * ay3;
+                    pts.push((px, py));
+                }
+                cx = ax3;
+                cy = ay3;
+            }
+            'A' | 'a' => {
+                let (Some(_rx), Some(_ry), Some(_rot), Some(_la), Some(_sw), Some(x), Some(y)) = (
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i),
+                ) else {
+                    break;
+                };
+                cx = if cmd == 'a' { cx + x } else { x };
+                cy = if cmd == 'a' { cy + y } else { y };
+                pts.push((cx, cy));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if !pts.is_empty() {
+        out.push((pts, closed));
+    }
+    out
+}
+
+fn try_decode_svg_to_rgba(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut tags: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        if rest.starts_with('!') || rest.starts_with('?') {
+            if let Some(gt) = rest.find('>') {
+                rest = &rest[gt + 1..];
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        let inner = rest[..gt].trim().trim_end_matches('/').trim();
+        rest = &rest[gt + 1..];
+        if inner.starts_with('/') {
+            continue;
+        }
+        let mut chars = inner.char_indices().peekable();
+        let mut tag_end = inner.len();
+        while let Some((idx, ch)) = chars.next() {
+            if ch.is_ascii_whitespace() {
+                tag_end = idx;
+                break;
+            }
+        }
+        let tag_name = inner[..tag_end].to_ascii_lowercase();
+        let mut attrs = Vec::new();
+        let mut attr_s = inner[tag_end..].trim();
+        while !attr_s.is_empty() {
+            let Some(eq) = attr_s.find('=') else { break };
+            let key = attr_s[..eq].trim().to_string();
+            let after = attr_s[eq + 1..].trim_start();
+            let quote = after.chars().next().unwrap_or('"');
+            if quote != '"' && quote != '\'' {
+                break;
+            }
+            let after_q = &after[1..];
+            let Some(close_q) = after_q.find(quote) else { break };
+            attrs.push((key, after_q[..close_q].to_string()));
+            attr_s = after_q[close_q + 1..].trim_start();
+        }
+        tags.push((tag_name, attrs));
+    }
+
+    let (mut vx, mut vy, mut vw, mut vh) = (0.0f32, 0.0f32, 100.0f32, 100.0f32);
+    if let Some((_, svg_attrs)) = tags.iter().find(|(n, _)| n == "svg") {
+        let refs: Vec<(&str, &str)> = svg_attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Some(vb) = svg_attr(&refs, "viewBox") {
+            let nums: Vec<f32> = vb
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                vx = nums[0];
+                vy = nums[1];
+                vw = nums[2];
+                vh = nums[3];
+            }
+        } else {
+            vw = svg_f32(&refs, "width", 100.0).max(1.0);
+            vh = svg_f32(&refs, "height", 100.0).max(1.0);
+        }
+    }
+
+    let side_cap = max_width.min(max_height).clamp(32, 256);
+    let aspect = (vw / vh).clamp(0.25, 4.0);
+    let (out_w, out_h) = if aspect >= 1.0 {
+        (side_cap, ((side_cap as f32 / aspect).round() as u32).max(1))
+    } else {
+        (((side_cap as f32 * aspect).round() as u32).max(1), side_cap)
+    };
+    let mut buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let scale_x = out_w as f32 / vw;
+    let scale_y = out_h as f32 / vh;
+    let px_scale = (scale_x + scale_y) * 0.5;
+
+    let mut grads: std::collections::HashMap<String, SvgGrad> = std::collections::HashMap::new();
+    let mut cur_grad: Option<(String, SvgGrad)> = None;
+    for (name, attrs) in &tags {
+        let refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if name == "lineargradient" || name == "radialgradient" {
+            if let Some((gid, g)) = cur_grad.take() {
+                grads.insert(gid, g);
+            }
+            if let Some(id) = svg_attr(&refs, "id") {
+                cur_grad = Some((
+                    id.to_string(),
+                    SvgGrad {
+                        radial: name == "radialgradient",
+                        x1: svg_f32(&refs, "x1", 0.0),
+                        y1: svg_f32(&refs, "y1", 0.0),
+                        x2: svg_f32(&refs, "x2", 1.0),
+                        y2: svg_f32(&refs, "y2", 0.0),
+                        cx: svg_f32(&refs, "cx", 0.5),
+                        cy: svg_f32(&refs, "cy", 0.5),
+                        r: svg_f32(&refs, "r", 0.5),
+                        stops: Vec::new(),
+                    },
+                ));
+            }
+        } else if name == "stop" {
+            if let Some((_, ref mut g)) = cur_grad {
+                let off = svg_f32(&refs, "offset", 0.0).clamp(0.0, 1.0);
+                let op = svg_f32(&refs, "stop-opacity", 1.0).clamp(0.0, 1.0);
+                if let Some(mut c) = svg_attr(&refs, "stop-color").and_then(parse_svg_color) {
+                    c[3] *= op;
+                    g.stops.push((off, c));
+                }
+            }
+        }
+    }
+    if let Some((gid, g)) = cur_grad.take() {
+        grads.insert(gid, g);
+    }
+
+    for (name, attrs) in &tags {
+        let refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let opacity = svg_f32(&refs, "opacity", 1.0).clamp(0.0, 1.0);
+        let fill_op = opacity * svg_f32(&refs, "fill-opacity", 1.0).clamp(0.0, 1.0);
+        let stroke_op = opacity * svg_f32(&refs, "stroke-opacity", 1.0).clamp(0.0, 1.0);
+        let fill = parse_svg_paint(svg_attr(&refs, "fill"), fill_op, None);
+        let stroke = parse_svg_paint(svg_attr(&refs, "stroke"), stroke_op, None);
+        let stroke_w = svg_f32(&refs, "stroke-width", 1.0) * px_scale;
+        let half_sw = stroke_w * 0.5;
+
+        let map_pt = |x: f32, y: f32| -> (f32, f32) { ((x - vx) * scale_x, (y - vy) * scale_y) };
+
+        match name.as_str() {
+            "circle" => {
+                let (cx, cy) = map_pt(svg_f32(&refs, "cx", 0.0), svg_f32(&refs, "cy", 0.0));
+                let r = svg_f32(&refs, "r", 0.0) * px_scale;
+                for py in 0..out_h {
+                    for px in 0..out_w {
+                        let d = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                        let nx = (px as f32 + 0.5) / out_w as f32;
+                        let ny = (py as f32 + 0.5) / out_h as f32;
+                        if !matches!(fill, SvgPaint::None) && d <= r + 0.75 {
+                            let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+                            blend_rgba(&mut buf, out_w, px, py, eval_paint(&fill, &grads, nx, ny, fill_op), cov);
+                        }
+                        if !matches!(stroke, SvgPaint::None) {
+                            let ring_d = (d - r).abs();
+                            if ring_d <= half_sw + 0.75 {
+                                let cov = (half_sw + 0.5 - ring_d).clamp(0.0, 1.0);
+                                blend_rgba(&mut buf, out_w, px, py, eval_paint(&stroke, &grads, nx, ny, stroke_op), cov);
+                            }
+                        }
+                    }
+                }
+            }
+            "ellipse" => {
+                let (cx, cy) = map_pt(svg_f32(&refs, "cx", 0.0), svg_f32(&refs, "cy", 0.0));
+                let rx = (svg_f32(&refs, "rx", 0.0) * scale_x).max(0.5);
+                let ry = (svg_f32(&refs, "ry", 0.0) * scale_y).max(0.5);
+                let rm = (rx + ry) * 0.5;
+                for py in 0..out_h {
+                    for px in 0..out_w {
+                        let nd = (((px as f32 + 0.5 - cx) / rx).powi(2) + ((py as f32 + 0.5 - cy) / ry).powi(2)).sqrt();
+                        let approx_d = (nd - 1.0) * rm;
+                        let nx = (px as f32 + 0.5) / out_w as f32;
+                        let ny = (py as f32 + 0.5) / out_h as f32;
+                        if !matches!(fill, SvgPaint::None) && approx_d <= 0.75 {
+                            blend_rgba(&mut buf, out_w, px, py, eval_paint(&fill, &grads, nx, ny, fill_op), (0.5 - approx_d).clamp(0.0, 1.0));
+                        }
+                        if !matches!(stroke, SvgPaint::None) && approx_d.abs() <= half_sw + 0.75 {
+                            blend_rgba(&mut buf, out_w, px, py, eval_paint(&stroke, &grads, nx, ny, stroke_op), (half_sw + 0.5 - approx_d.abs()).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+            "rect" => {
+                let (rx0, ry0) = map_pt(svg_f32(&refs, "x", 0.0), svg_f32(&refs, "y", 0.0));
+                let rw = svg_f32(&refs, "width", 0.0) * scale_x;
+                let rh = svg_f32(&refs, "height", 0.0) * scale_y;
+                let rad = (svg_f32(&refs, "rx", 0.0) * px_scale).min(rw * 0.5).min(rh * 0.5);
+                let hxw = rw * 0.5;
+                let hyh = rh * 0.5;
+                let rcx = rx0 + hxw;
+                let rcy = ry0 + hyh;
+                for py in 0..out_h {
+                    for px in 0..out_w {
+                        let qx = (px as f32 + 0.5 - rcx).abs() - (hxw - rad);
+                        let qy = (py as f32 + 0.5 - rcy).abs() - (hyh - rad);
+                        let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                        let nx = (px as f32 + 0.5) / out_w as f32;
+                        let ny = (py as f32 + 0.5) / out_h as f32;
+                        if !matches!(fill, SvgPaint::None) && sdf <= 0.75 {
+                            blend_rgba(&mut buf, out_w, px, py, eval_paint(&fill, &grads, nx, ny, fill_op), (0.5 - sdf).clamp(0.0, 1.0));
+                        }
+                        if !matches!(stroke, SvgPaint::None) && sdf.abs() <= half_sw + 0.75 {
+                            blend_rgba(&mut buf, out_w, px, py, eval_paint(&stroke, &grads, nx, ny, stroke_op), (half_sw + 0.5 - sdf.abs()).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+            "line" => {
+                let (x1, y1) = map_pt(svg_f32(&refs, "x1", 0.0), svg_f32(&refs, "y1", 0.0));
+                let (x2, y2) = map_pt(svg_f32(&refs, "x2", 0.0), svg_f32(&refs, "y2", 0.0));
+                if !matches!(stroke, SvgPaint::None) {
+                    for py in 0..out_h {
+                        for px in 0..out_w {
+                            let d = dist_point_seg(px as f32 + 0.5, py as f32 + 0.5, x1, y1, x2, y2);
+                            if d <= half_sw + 0.75 {
+                                let nx = (px as f32 + 0.5) / out_w as f32;
+                                let ny = (py as f32 + 0.5) / out_h as f32;
+                                blend_rgba(&mut buf, out_w, px, py, eval_paint(&stroke, &grads, nx, ny, stroke_op), (half_sw + 0.5 - d).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+            }
+            "polygon" | "polyline" => {
+                let closed = name == "polygon";
+                let nums: Vec<f32> = svg_attr(&refs, "points")
+                    .unwrap_or_default()
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                let pts: Vec<(f32, f32)> = nums.chunks_exact(2).map(|c| map_pt(c[0], c[1])).collect();
+                if pts.len() >= 2 {
+                    raster_poly(&mut buf, out_w, out_h, &pts, closed, &fill, &stroke, half_sw, &grads, fill_op, stroke_op);
+                }
+            }
+            "path" => {
+                if let Some(d_str) = svg_attr(&refs, "d") {
+                    for (sub, closed) in parse_svg_path_subpaths(d_str) {
+                        let mapped: Vec<(f32, f32)> = sub.into_iter().map(|(x, y)| map_pt(x, y)).collect();
+                        if mapped.len() >= 2 {
+                            raster_poly(&mut buf, out_w, out_h, &mapped, closed, &fill, &stroke, half_sw, &grads, fill_op, stroke_op);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((out_w, out_h, buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_poly(
+    buf: &mut [u8],
+    out_w: u32,
+    out_h: u32,
+    pts: &[(f32, f32)],
+    closed: bool,
+    fill: &SvgPaint,
+    stroke: &SvgPaint,
+    half_sw: f32,
+    grads: &std::collections::HashMap<String, SvgGrad>,
+    fill_op: f32,
+    stroke_op: f32,
+) {
+    let do_fill = closed && !matches!(fill, SvgPaint::None);
+    let do_stroke = !matches!(stroke, SvgPaint::None);
+    if !do_fill && !do_stroke {
+        return;
+    }
+    let edge_count = if closed { pts.len() } else { pts.len().saturating_sub(1) };
+    for py in 0..out_h {
+        let fy = py as f32 + 0.5;
+        for px in 0..out_w {
+            let fx = px as f32 + 0.5;
+            let nx = fx / out_w as f32;
+            let ny = fy / out_h as f32;
+            if do_fill && point_in_poly(fx, fy, pts) {
+                blend_rgba(buf, out_w, px, py, eval_paint(fill, grads, nx, ny, fill_op), 1.0);
+            }
+            if do_stroke {
+                let mut min_d = f32::MAX;
+                for idx in 0..edge_count {
+                    let a = pts[idx];
+                    let b = pts[(idx + 1) % pts.len()];
+                    min_d = min_d.min(dist_point_seg(fx, fy, a.0, a.1, b.0, b.1));
+                }
+                if min_d <= half_sw + 0.75 {
+                    blend_rgba(buf, out_w, px, py, eval_paint(stroke, grads, nx, ny, stroke_op), (half_sw + 0.5 - min_d).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{crop_and_mask_circle_rgba, decode_image_to_rgba, encode_rgba_to_png};
+
+    #[test]
+    fn decodes_svg_decoration_to_rgba() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#10b981"/>
+                <stop offset="100%" stop-color="#6366f1"/>
+            </linearGradient></defs>
+            <circle cx="50" cy="50" r="44" fill="none" stroke="url(#g)" stroke-width="6"/>
+        </svg>"##;
+        let (w, h, rgba) = decode_image_to_rgba(svg, 96, 96).expect("SVG rasterize");
+        assert_eq!((w, h), (96, 96));
+        assert_eq!(rgba.len(), 96 * 96 * 4);
+        assert_eq!(rgba[((48 * 96 + 48) * 4) + 3], 0);
+        let ring = ((48 * 96 + 6) * 4) + 3;
+        assert!(rgba[ring] > 100, "ring stroke should be opaque");
+    }
 
     #[test]
     fn test_crop_and_mask_circle_rgba_clears_corners() {
@@ -443,5 +1310,64 @@ mod tests {
         let (w, h, decoded) = decode_image_to_rgba(&png, 64, 64).expect("WIC PNG decode");
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn decodes_system_photos_with_color_profiles() {
+        for path in [
+            r"C:\Windows\Web\4K\Wallpaper\Windows\img0_1920x1200.jpg",
+            r"C:\Windows\Web\Screen\img100.jpg",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let (w, h, rgba) = decode_image_to_rgba(&bytes, 96, 96).expect("decode");
+            assert!(w <= 96 && h <= 96 && w > 0 && h > 0);
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            // Uma foto de verdade nao sai toda preta nem toda branca.
+            let avg: u64 = rgba.chunks(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum::<u64>() / (w as u64 * h as u64 * 3);
+            assert!(avg > 5 && avg < 250, "media {avg}");
+        }
+    }
+
+    /// O papel de parede padrao do Windows 11 e azul: tem que sair azul (antes, imagens que
+    /// passavam pelo perfil de cor saiam com azul e vermelho trocados, o azul virando laranja).
+    #[test]
+    fn blue_photo_stays_blue() {
+        let Ok(bytes) = std::fs::read(r"C:WindowsWebWallpaperWindowsimg0.jpg") else { return };
+        let (_, _, rgba) = decode_image_to_rgba(&bytes, 64, 64).expect("decode");
+        let (mut r, mut b) = (0u64, 0u64);
+        for p in rgba.chunks(4) {
+            r += p[0] as u64;
+            b += p[2] as u64;
+        }
+        assert!(b > r, "azul {b} deveria passar o vermelho {r}");
+    }
+
+    /// Ferramenta manual: `GOLIVE_IMG_DIR=... cargo test -- --ignored print_avg` mostra a media RGB.
+    #[test]
+    #[ignore]
+    fn print_avg_colors() {
+        let Ok(dir) = std::env::var("GOLIVE_IMG_DIR") else { return };
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        names.sort();
+        for path in names {
+            let bytes = std::fs::read(&path).unwrap();
+            match decode_image_to_rgba(&bytes, 64, 64) {
+                Ok((w, h, rgba)) => {
+                    let n = (w * h) as u64;
+                    let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+                    for p in rgba.chunks(4) {
+                        r += p[0] as u64;
+                        g += p[1] as u64;
+                        b += p[2] as u64;
+                    }
+                    println!("AVG {} {} {} {}", path.file_name().unwrap().to_string_lossy(), r / n, g / n, b / n);
+                    if let Ok(out) = std::env::var("GOLIVE_IMG_OUT") {
+                        let png = encode_rgba_to_png(w, h, &rgba).unwrap();
+                        std::fs::write(format!("{out}/{}.png", path.file_name().unwrap().to_string_lossy()), png).unwrap();
+                    }
+                }
+                Err(e) => println!("AVG {} ERR {e}", path.file_name().unwrap().to_string_lossy()),
+            }
+        }
     }
 }

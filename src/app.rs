@@ -4,7 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::config::{signaling_ws_url, AppConfig, MOD_AMIGOS, MOD_FERRAMENTAS, MOD_PERFIL, MOD_PERMISSOES_CHAMADA};
+use crate::config::{
+    signaling_ws_url, AppConfig, MOD_AMIGOS, MOD_CHAT_AVANCADO, MOD_CONTROLE_REMOTO,
+    MOD_FERRAMENTAS, MOD_GRAVACAO, MOD_GRUPOS, MOD_LOJA, MOD_MENSAGENS, MOD_MIDIA_SALA,
+    MOD_PAGINAS_GOLIVE, MOD_PERFIL, MOD_PERMISSOES_CHAMADA, MOD_TEMAS,
+};
 use crate::media::audio::{CapturedAudioFrame, MicCapture};
 use crate::media::audio_mixer::AudioMixer;
 use crate::media::camera_capture::CameraCapturer;
@@ -19,7 +23,90 @@ use crate::media::system_audio::{spawn_system_audio_worker, SystemAudioMode};
 use crate::media::video_stream::VideoTexturePool;
 #[cfg(feature = "mod_perfil")]
 use crate::net::auth::{fetch_user_profile, UserProfileData};
-use crate::net::auth::{fetch_ice_servers, fetch_me, login_account, AccountInfo};
+use crate::net::auth::{fetch_ice_servers, fetch_me, login_account, register_account, AccountInfo};
+
+/// O formulario "Criar conta" (CreateAccountForm do site). So existe enquanto esta aberto.
+#[derive(Default)]
+pub struct SignupForm {
+    pub display_name: String,
+    /// `None` enquanto a pessoa nao digitou no campo: segue o nome de exibicao.
+    pub typed_username: Option<String>,
+    pub email: String,
+    pub password: String,
+    pub show_password: bool,
+    pub errors: SignupErrors,
+    pub form_error: Option<String>,
+    pub in_flight: bool,
+    /// Ultima resposta de disponibilidade: (usuario em minusculas, valido, livre).
+    pub check: Option<(String, bool, bool)>,
+    /// Usuario cuja checagem falhou (para parar de dizer "Verificando...").
+    pub check_failed: Option<String>,
+    /// Usuario sendo checado agora e quando o campo mudou pela ultima vez (debounce de 400 ms).
+    pub check_in_flight: Option<String>,
+    pub edited_at: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+pub struct SignupErrors {
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+    pub email: Option<String>,
+    pub password: Option<String>,
+}
+
+impl SignupForm {
+    /// O usuario do formulario: o digitado ou o sugerido a partir do nome de exibicao.
+    pub fn username(&self) -> String {
+        match &self.typed_username {
+            Some(u) => u.trim().to_string(),
+            None => username_from_display_name(&self.display_name),
+        }
+    }
+}
+
+/// "João Silva" -> "joao_silva" (o mesmo `usernameFromDisplayName` do site).
+pub fn username_from_display_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars().flat_map(|c| c.to_lowercase()) {
+        let c = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c if c.is_ascii_alphanumeric() || c == '_' => c,
+            _ => '_',
+        };
+        if c == '_' && (out.is_empty() || out.ends_with('_')) {
+            continue;
+        }
+        out.push(c);
+    }
+    let out: String = out.trim_end_matches('_').chars().take(20).collect();
+    let out = out.trim_end_matches('_').to_string();
+    if out.len() >= 3 {
+        out
+    } else {
+        String::new()
+    }
+}
+
+pub fn is_valid_username(u: &str) -> bool {
+    (3..=20).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn is_valid_signup_email(e: &str) -> bool {
+    let e = e.trim();
+    let Some((local, domain)) = e.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !e.chars().any(char::is_whitespace)
+        && !domain.contains('@')
+        && domain.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+}
 #[cfg(feature = "mod_permissoes_chamada")]
 use crate::net::protocol::RoomBan;
 use crate::net::protocol::{
@@ -75,6 +162,12 @@ pub struct MediaTileEntry {
 enum AuthTaskResult {
     LoginOk(String, AccountInfo),
     LoginErr(String),
+    RegisterErr(String),
+    /// Resposta de `/auth/username-available` para `username` (`None` = nao deu para saber).
+    UsernameCheck {
+        username: String,
+        answer: Option<(bool, bool)>,
+    },
     MeOk(AccountInfo),
     MeErr,
 }
@@ -88,7 +181,14 @@ enum MetaPollCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSystemTab {
     System,
+    Mods,
     About,
+}
+
+enum ModMgrEvent {
+    CatalogLoaded(Vec<crate::net::updater::RemoteModCatalogItem>),
+    BinarySwitchReady(Result<AvailableUpdate, String>),
+    ModsAutoUpdated(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +221,16 @@ enum MetaFeedEvent {
         rgba: Vec<u8>,
     },
     AvatarFailed {
+        url: String,
+    },
+    /// Imagem qualquer (emoji personalizado, icone de grupo): sem o recorte redondo do avatar.
+    ImageReady {
+        url: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    ImageFailed {
         url: String,
     },
     #[cfg(feature = "mod_perfil")]
@@ -225,6 +335,9 @@ pub struct ActiveScreenWorker {
     pub has_audio: bool,
     pub output_width: u32,
     pub output_height: u32,
+    /// Comecou usando algo exclusivo do Pro (resolucao, fps ou bitrate). Se o plano cair
+    /// (logout, Pro expirado), `enforce_plan_limits` reinicia a transmissao no limite gratuito.
+    quality: (ShareResolution, ShareFps, ShareBitrate),
     preview_enabled: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<std::thread::JoinHandle<()>>,
@@ -239,6 +352,18 @@ struct CapturedScreenTick {
 }
 
 #[cfg(feature = "mod_perfil")]
+pub enum ProfileModActionEvent {
+    BadgesLoaded(Result<Vec<crate::net::auth::ProfileBadgeInfo>, String>),
+    PrivacyLoaded(Result<String, String>),
+    Mutated {
+        reload_uid: Option<String>,
+        refresh_me: bool,
+        msg: String,
+    },
+    Err(String),
+}
+
+#[cfg(feature = "mod_perfil")]
 pub struct ProfileModState {
     pub open_profile_target: Option<ProfileTarget>,
     pub profile_cache: HashMap<String, UserProfileData>,
@@ -246,11 +371,26 @@ pub struct ProfileModState {
     pub profile_error: Option<String>,
     pub profile_banner_textures: HashMap<String, egui::TextureHandle>,
     pub profile_banner_in_flight: HashSet<String>,
+    pub badges_catalog: Vec<crate::net::auth::ProfileBadgeInfo>,
+    pub badges_requested: bool,
+    pub comment_privacy: Option<String>,
+    pub comment_draft: String,
+    pub editing_self: bool,
+    pub edit_display_name: String,
+    pub edit_username: String,
+    pub edit_bio: String,
+    pub edit_pronouns: String,
+    pub edit_square: bool,
+    pub action_busy: bool,
+    pub action_status: Option<String>,
+    pub action_tx: mpsc::UnboundedSender<ProfileModActionEvent>,
+    pub action_rx: mpsc::UnboundedReceiver<ProfileModActionEvent>,
 }
 
 #[cfg(feature = "mod_perfil")]
 impl ProfileModState {
     pub fn new() -> Self {
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
         Self {
             open_profile_target: None,
             profile_cache: HashMap::new(),
@@ -258,6 +398,20 @@ impl ProfileModState {
             profile_error: None,
             profile_banner_textures: HashMap::new(),
             profile_banner_in_flight: HashSet::new(),
+            badges_catalog: Vec::new(),
+            badges_requested: false,
+            comment_privacy: None,
+            comment_draft: String::new(),
+            editing_self: false,
+            edit_display_name: String::new(),
+            edit_username: String::new(),
+            edit_bio: String::new(),
+            edit_pronouns: String::new(),
+            edit_square: false,
+            action_busy: false,
+            action_status: None,
+            action_tx,
+            action_rx,
         }
     }
 }
@@ -295,6 +449,8 @@ pub struct GoLiveLiteApp {
     pub login_password: String,
     pub login_error: Option<String>,
     pub login_in_flight: bool,
+    /// `Some` = o modal de conta esta em "Criar conta" (em vez de "Entrar na conta").
+    pub signup: Option<Box<SignupForm>>,
     pub logged_account: Option<AccountInfo>,
     auth_rx: mpsc::UnboundedReceiver<AuthTaskResult>,
     auth_tx: mpsc::UnboundedSender<AuthTaskResult>,
@@ -326,6 +482,8 @@ pub struct GoLiveLiteApp {
     pub room_capture_watermark: bool,
     pub protected_room_blocked: Option<String>,
     pub room_permissions: RoomPermissions,
+    pub room_theme_id: Option<String>,
+    pub room_location: Option<(f64, f64)>,
     pub self_device_no: Option<u32>,
     pub guest_points: u64,
     pub chat_notifications_muted: bool,
@@ -366,6 +524,17 @@ pub struct GoLiveLiteApp {
     #[cfg(feature = "mod_ferramentas")]
     wb_image_textures: HashMap<String, egui::TextureHandle>,
     avatar_in_flight: HashSet<String>,
+    /// Ordem de uso dos avatares (o mais antigo sai primeiro quando o cache enche).
+    avatar_lru: std::collections::VecDeque<String>,
+    /// Avatares que falharam e quando: so tenta de novo depois de 2 minutos (antes, uma falha
+    /// virava download a cada quadro).
+    avatar_failed: HashMap<String, std::time::Instant>,
+    /// Imagens que nao sao avatar (emojis personalizados, icones de grupo), com o mesmo cuidado:
+    /// LRU de 96, 4 downloads por vez e espera de 2 min depois de uma falha.
+    image_textures: HashMap<String, egui::TextureHandle>,
+    image_lru: std::collections::VecDeque<String>,
+    image_in_flight: HashSet<String>,
+    image_failed: HashMap<String, std::time::Instant>,
     last_partner_view_id: Option<String>,
     last_partner_session_view_id: Option<String>,
     pub room_link_copied_until_ms: u64,
@@ -391,6 +560,7 @@ pub struct GoLiveLiteApp {
     // WebRTC & Video
     webrtc_tx: mpsc::UnboundedSender<WebRtcCommand>,
     webrtc_rx: mpsc::UnboundedReceiver<WebRtcEvent>,
+    ice_servers_cache: Arc<std::sync::Mutex<Vec<crate::net::protocol::IceServerConfig>>>,
     keyframe_signals: KeyframeSignals,
     policy_map: VideoRenderPolicyMap,
     pub enabled_grid_preview_tiles: HashSet<String>,
@@ -421,11 +591,17 @@ pub struct GoLiveLiteApp {
     pub left_sidebar_collapsed: bool,
     pub right_sidebar_collapsed: bool,
     pub focused_tile_id: Option<String>,
+    pub hyperfocus_tile_id: Option<String>,
     /// Area do palco no ultimo frame (o painel de Ferramentas fica sobre ela, como no site).
     pub stage_rect: Option<egui::Rect>,
     pub fullscreen_tile_id: Option<String>,
     was_os_fullscreen: bool,
     pub pip_tile_id: Option<String>,
+    pub tile_orientations: HashMap<String, crate::ui::video_tile::TileOrientation>,
+    pub open_orientation_tile_id: Option<String>,
+    pub tile_zooms: HashMap<String, f32>,
+    pub obs_copied_tile_until: Option<(String, u64)>,
+    pub recv_wait_timers: HashMap<(String, String), (Instant, u8)>,
     pub home_room_private: bool,
     pub home_private_create: bool,
     pub home_user_menu_open: bool,
@@ -445,6 +621,39 @@ pub struct GoLiveLiteApp {
     /// Modificacao "Amigos": so existe com ela instalada e uma conta logada.
     #[cfg(feature = "mod_amigos")]
     pub amigos: Option<Box<crate::ui::friends_view::AmigosState>>,
+    #[cfg(feature = "mod_temas")]
+    pub themes_mod: Option<Box<crate::ui::themes_view::ThemesState>>,
+    pub pro_page: Option<Box<crate::ui::pro_view::ProPageState>>,
+    #[cfg(feature = "mod_loja")]
+    pub store_mod: Option<Box<crate::ui::store_view::StoreState>>,
+    #[cfg(feature = "mod_paginas_golive")]
+    pub pages_mod: Option<Box<crate::ui::pages_view::PagesState>>,
+    #[cfg(feature = "mod_mensagens")]
+    pub dm_mod: Option<Box<crate::ui::dm_view::DmCallState>>,
+    /// "Paginas do Go Live": a chamada continua enquanto a pessoa navega (a sala sai da tela e
+    /// fica a barra de `call_dock` no canto). Sem a modificacao fica sempre `false`.
+    pub room_docked: bool,
+    pub call_dock_expanded: bool,
+    /// Nome mostrado na barra (ex.: o canal de voz de um grupo); `None` usa o nome da sala.
+    pub call_dock_label: Option<String>,
+    #[cfg(feature = "mod_grupos")]
+    pub groups_mod: Option<Box<crate::ui::groups_view::GroupsModState>>,
+    #[cfg(feature = "mod_gravacao")]
+    pub recording_mod: Option<Box<crate::media::recorder::RecordingModState>>,
+    #[cfg(feature = "mod_midia_sala")]
+    pub room_media_mod: Option<Box<crate::ui::room_media_view::RoomMediaModState>>,
+    #[cfg(feature = "mod_controle_remoto")]
+    pub remote_ctrl_mod: Option<Box<crate::ui::remote_ctrl_view::RemoteCtrlModState>>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub chat_adv: Option<Box<crate::ui::chat_adv_view::ChatAdvState>>,
+    pub shared_want_mods: Arc<AtomicBool>,
+    pub shared_installed_mods: Arc<std::sync::Mutex<Vec<String>>>,
+    pub mod_catalog: Vec<crate::net::updater::RemoteModCatalogItem>,
+    pub mod_selection_draft: HashSet<String>,
+    pub mod_manager_loading: bool,
+    pub mod_manager_status: Option<String>,
+    mod_mgr_tx: mpsc::UnboundedSender<ModMgrEvent>,
+    mod_mgr_rx: mpsc::UnboundedReceiver<ModMgrEvent>,
     pub show_user_settings_modal: bool,
     pub user_settings_tab: UserSettingsTab,
     pub show_app_system_modal: bool,
@@ -561,18 +770,28 @@ impl GoLiveLiteApp {
 
         let (meta_tx, meta_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let (mod_mgr_tx, mod_mgr_rx) = mpsc::unbounded_channel();
         let (meta_wake_tx, meta_wake_rx) = std::sync::mpsc::channel();
         let partner_current_id = Arc::new(std::sync::Mutex::new(None::<String>));
         let shared_account_token = Arc::new(std::sync::Mutex::new(config.account_token.clone()));
         let shared_guest_token = Arc::new(std::sync::Mutex::new(config.guest_token.clone()));
+        let shared_want_mods = Arc::new(AtomicBool::new(!config.enabled_modifications.is_empty()));
+        let shared_installed_mods = Arc::new(std::sync::Mutex::new(
+            config.enabled_modifications.clone(),
+        ));
+        let mod_selection_draft: HashSet<String> =
+            config.enabled_modifications.iter().cloned().collect();
         spawn_meta_feed_poller(
             crate::config::signaling_ws_url(),
             meta_tx.clone(),
             update_tx.clone(),
+            mod_mgr_tx.clone(),
             meta_wake_rx,
             Arc::clone(&partner_current_id),
             Arc::clone(&shared_account_token),
             Arc::clone(&shared_guest_token),
+            Arc::clone(&shared_want_mods),
+            Arc::clone(&shared_installed_mods),
             cc.egui_ctx.clone(),
         );
 
@@ -625,6 +844,7 @@ impl GoLiveLiteApp {
             login_password: String::new(),
             login_error: None,
             login_in_flight: false,
+            signup: None,
             logged_account: None,
             auth_rx,
             auth_tx,
@@ -665,6 +885,12 @@ impl GoLiveLiteApp {
             #[cfg(feature = "mod_ferramentas")]
             wb_image_textures: HashMap::new(),
             avatar_in_flight: HashSet::new(),
+            avatar_lru: std::collections::VecDeque::new(),
+            avatar_failed: HashMap::new(),
+            image_textures: HashMap::new(),
+            image_lru: std::collections::VecDeque::new(),
+            image_in_flight: HashSet::new(),
+            image_failed: HashMap::new(),
             last_partner_view_id: None,
             last_partner_session_view_id: None,
             room_link_copied_until_ms: 0,
@@ -694,6 +920,8 @@ impl GoLiveLiteApp {
             room_capture_watermark: false,
             protected_room_blocked: None,
             room_permissions: RoomPermissions::all_allowed(),
+            room_theme_id: None,
+            room_location: None,
             self_device_no: None,
             guest_points: 0,
             chat_notifications_muted: false,
@@ -704,6 +932,7 @@ impl GoLiveLiteApp {
             mixer,
             webrtc_tx,
             webrtc_rx,
+            ice_servers_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             keyframe_signals,
             policy_map,
             enabled_grid_preview_tiles: HashSet::new(),
@@ -730,10 +959,16 @@ impl GoLiveLiteApp {
             left_sidebar_collapsed: false,
             right_sidebar_collapsed: false,
             focused_tile_id: None,
+            hyperfocus_tile_id: None,
             stage_rect: None,
             fullscreen_tile_id: None,
             was_os_fullscreen: false,
             pip_tile_id: None,
+            tile_orientations: HashMap::new(),
+            open_orientation_tile_id: None,
+            tile_zooms: HashMap::new(),
+            obs_copied_tile_until: None,
+            recv_wait_timers: HashMap::new(),
             home_room_private: false,
             home_private_create: false,
             home_user_menu_open: false,
@@ -764,6 +999,36 @@ impl GoLiveLiteApp {
             },
             #[cfg(feature = "mod_amigos")]
             amigos: None,
+            #[cfg(feature = "mod_temas")]
+            themes_mod: None,
+            pro_page: None,
+            #[cfg(feature = "mod_loja")]
+            store_mod: None,
+            #[cfg(feature = "mod_paginas_golive")]
+            pages_mod: None,
+            #[cfg(feature = "mod_mensagens")]
+            dm_mod: None,
+            room_docked: false,
+            call_dock_expanded: false,
+            call_dock_label: None,
+            #[cfg(feature = "mod_grupos")]
+            groups_mod: None,
+            #[cfg(feature = "mod_gravacao")]
+            recording_mod: None,
+            #[cfg(feature = "mod_midia_sala")]
+            room_media_mod: None,
+            #[cfg(feature = "mod_controle_remoto")]
+            remote_ctrl_mod: None,
+            #[cfg(feature = "mod_chat_avancado")]
+            chat_adv: None,
+            shared_want_mods,
+            shared_installed_mods,
+            mod_catalog: Vec::new(),
+            mod_selection_draft,
+            mod_manager_loading: false,
+            mod_manager_status: None,
+            mod_mgr_tx,
+            mod_mgr_rx,
             show_user_settings_modal: false,
             user_settings_tab: UserSettingsTab::Account,
             show_app_system_modal: false,
@@ -782,6 +1047,17 @@ impl GoLiveLiteApp {
         } else {
             &self.config.display_name
         }
+    }
+
+    pub fn sig_sender(&self) -> mpsc::UnboundedSender<SignalingCommand> {
+        self.sig_tx.clone()
+    }
+
+    pub fn ice_servers_snapshot(&self) -> Vec<crate::net::protocol::IceServerConfig> {
+        self.ice_servers_cache
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn current_plan_tier(&self) -> PlanTier {
@@ -808,6 +1084,65 @@ impl GoLiveLiteApp {
         !fps.requires_pro()
             || self.current_plan_tier().is_pro()
             || self.has_feature("fps_120")
+    }
+
+    /// Troca no config o que o plano atual nao permite pelo maximo gratuito (1080p / 60 fps /
+    /// Ultra). Assim a tela de qualidade mostra o que de fato vai ser usado.
+    pub fn sanitize_quality_for_plan(&mut self) {
+        let mut changed = false;
+        if !self.can_use_resolution(self.config.share_resolution) {
+            self.config.share_resolution = ShareResolution::P1080;
+            changed = true;
+        }
+        if !self.can_use_fps(self.config.share_fps) {
+            self.config.share_fps = ShareFps::Fps60;
+            changed = true;
+        }
+        if !self.can_use_bitrate(self.config.share_bitrate) {
+            self.config.share_bitrate = ShareBitrate::Ultra;
+            changed = true;
+        }
+        if changed {
+            self.config.save();
+        }
+    }
+
+    /// Chamado sempre que a conta muda (login, logout, /auth/me, pontos). Sem Pro:
+    /// transmissoes que comecaram com qualidade Pro reiniciam no limite gratuito, e telas
+    /// acima do limite do plano param. Nao da para seguir em 4K depois de sair da conta.
+    pub fn enforce_plan_limits(&mut self) {
+        self.sanitize_quality_for_plan();
+        let max_screens = self.current_plan_tier().max_screens();
+        let excess: Vec<String> = self
+            .active_screen_slots
+            .iter()
+            .skip(max_screens)
+            .map(|w| w.slot.clone())
+            .collect();
+        for slot in excess {
+            self.stop_screen_slot(&slot);
+        }
+        let restart: Vec<(String, ShareTarget)> = self
+            .active_screen_slots
+            .iter()
+            .filter(|w| {
+                let (res, fps, br) = w.quality;
+                !self.can_use_resolution(res) || !self.can_use_fps(fps) || !self.can_use_bitrate(br)
+            })
+            .map(|w| (w.slot.clone(), w.target.clone()))
+            .collect();
+        if restart.is_empty() {
+            return;
+        }
+        for (slot, _) in &restart {
+            self.stop_screen_slot(slot);
+        }
+        for (_, target) in restart {
+            self.start_screen_share(target);
+        }
+        self.room_banner_error = Some(
+            "Sua transmissao voltou para a qualidade do plano gratuito (1080p, 60 fps).".to_string(),
+        );
     }
 
     pub fn can_use_bitrate(&self, br: ShareBitrate) -> bool {
@@ -944,8 +1279,96 @@ impl GoLiveLiteApp {
         });
     }
 
+    /// Abre o modal de conta direto em "Criar conta".
+    pub fn open_signup(&mut self) {
+        self.show_login_box = true;
+        self.login_error = None;
+        self.signup.get_or_insert_with(Default::default);
+    }
+
+    /// Valida como o site e manda `POST /auth/register`; deu certo = mesmo caminho do login.
+    pub fn start_account_register(&mut self) {
+        let Some(form) = self.signup.as_mut() else {
+            return;
+        };
+        if form.in_flight {
+            return;
+        }
+        let username = form.username();
+        let taken = form
+            .check
+            .as_ref()
+            .is_some_and(|(u, valid, free)| *u == username.to_lowercase() && *valid && !*free);
+        form.errors = SignupErrors {
+            display_name: form
+                .display_name
+                .trim()
+                .is_empty()
+                .then(|| "Escolha um nome de exibição.".to_string()),
+            username: if !is_valid_username(&username) {
+                Some("Usuário deve ter 3 a 20 letras, números ou _.".to_string())
+            } else if taken {
+                Some(format!("@{} já está em uso.", username))
+            } else {
+                None
+            },
+            email: (!is_valid_signup_email(&form.email)).then(|| "Informe um e-mail válido.".to_string()),
+            password: (form.password.chars().count() < 6)
+                .then(|| "Senha deve ter ao menos 6 caracteres.".to_string()),
+        };
+        form.form_error = None;
+        let e = &form.errors;
+        if e.display_name.is_some() || e.username.is_some() || e.email.is_some() || e.password.is_some() {
+            return;
+        }
+        form.in_flight = true;
+        let ws = signaling_ws_url();
+        let (display, email, pass) = (form.display_name.clone(), form.email.clone(), form.password.clone());
+        let atx = self.auth_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let _ = match register_account(&ws, &username, &display, &pass, &email) {
+                Ok((tok, acc)) => atx.send(AuthTaskResult::LoginOk(tok, acc)),
+                Err(e) => atx.send(AuthTaskResult::RegisterErr(e)),
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    /// Pergunta se o usuario esta livre 400 ms depois da ultima tecla (uma vez por usuario).
+    pub fn poll_username_check(&mut self) {
+        let Some(form) = self.signup.as_mut() else {
+            return;
+        };
+        let username = form.username();
+        let key = username.to_lowercase();
+        if !is_valid_username(&username)
+            || form.check.as_ref().is_some_and(|(u, _, _)| *u == key)
+            || form.check_failed.as_deref() == Some(key.as_str())
+            || form.check_in_flight.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        let wait = std::time::Duration::from_millis(400);
+        let since = form.edited_at.map(|t| t.elapsed()).unwrap_or(wait);
+        if since < wait {
+            self.egui_ctx.request_repaint_after(wait - since);
+            return;
+        }
+        form.check_in_flight = Some(key.clone());
+        let ws = signaling_ws_url();
+        let atx = self.auth_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let answer = crate::net::auth::check_username_available(&ws, &key);
+            let _ = atx.send(AuthTaskResult::UsernameCheck { username: key, answer });
+            ctx.request_repaint();
+        });
+    }
+
     pub fn logout_account(&mut self) {
         self.logged_account = None;
+        self.enforce_plan_limits();
         #[cfg(feature = "mod_amigos")]
         if self.amigos.take().is_some() {
             self.send_tool_json(serde_json::json!({ "type": "presence-watch", "ids": [] }));
@@ -957,8 +1380,12 @@ impl GoLiveLiteApp {
         }
         let ws = signaling_ws_url();
         let wtx = self.webrtc_tx.clone();
+        let ice_cache = Arc::clone(&self.ice_servers_cache);
         std::thread::spawn(move || {
             let ice = fetch_ice_servers(&ws, None);
+            if let Ok(mut g) = ice_cache.lock() {
+                *g = ice.clone();
+            }
             let _ = wtx.send(WebRtcCommand::SetIceServers(ice));
         });
     }
@@ -1026,8 +1453,12 @@ impl GoLiveLiteApp {
             let ws = signaling_ws_url();
             let acc_tok = self.config.account_token.clone();
             let wtx = self.webrtc_tx.clone();
+            let ice_cache = Arc::clone(&self.ice_servers_cache);
             std::thread::spawn(move || {
                 let ice = fetch_ice_servers(&ws, acc_tok.as_deref());
+                if let Ok(mut g) = ice_cache.lock() {
+                    *g = ice.clone();
+                }
                 let _ = wtx.send(WebRtcCommand::SetIceServers(ice));
             });
         }
@@ -1053,10 +1484,16 @@ impl GoLiveLiteApp {
     }
 
     pub fn leave_room(&mut self) {
+        self.room_docked = false;
+        self.call_dock_label = None;
         self.close_stats_overlay();
         self.stop_all_screen_shares();
         self.stop_camera();
         self.mic.stop();
+        #[cfg(feature = "mod_controle_remoto")]
+        if let Some(ref mut rc) = self.remote_ctrl_mod {
+            rc.leave_room_cleanup(&self.sig_tx, &self.mic);
+        }
         let _ = self.webrtc_tx.send(WebRtcCommand::CloseAll);
         let _ = self.sig_tx.send(SignalingCommand::LeaveRoom);
 
@@ -1081,6 +1518,35 @@ impl GoLiveLiteApp {
         self.room_capture_protected = false;
         self.room_capture_watermark = false;
         self.room_permissions = RoomPermissions::all_allowed();
+        self.room_theme_id = None;
+        self.room_location = None;
+        #[cfg(feature = "mod_gravacao")]
+        let stop_rec_notice = if let Some(ref mut rec) = self.recording_mod {
+            rec.active_recorders.clear();
+            rec.open = false;
+            let notice = rec.stop();
+            rec.shutdown(&self.mixer, &self.mic);
+            notice
+        } else {
+            None
+        };
+        #[cfg(feature = "mod_gravacao")]
+        if let Some(notice) = stop_rec_notice {
+            self.send_ws_json(notice);
+        }
+        #[cfg(feature = "mod_midia_sala")]
+        if let Some(ref mut rm) = self.room_media_mod {
+            rm.open = false;
+        }
+        #[cfg(feature = "mod_controle_remoto")]
+        if let Some(ref mut rc) = self.remote_ctrl_mod {
+            rc.open = false;
+            rc.role = crate::net::remote_ctrl::RemoteControlRole::Idle;
+        }
+        #[cfg(feature = "mod_chat_avancado")]
+        if let Some(ref mut ca) = self.chat_adv {
+            ca.reset_room();
+        }
         self.show_stream_quality_modal = false;
         self.show_stop_screens_popover = false;
         self.show_share_settings_modal = false;
@@ -1107,13 +1573,19 @@ impl GoLiveLiteApp {
         self.device_conflict = None;
         self.room_banner_error = None;
         self.focused_tile_id = None;
+        self.hyperfocus_tile_id = None;
         let ctx = self.egui_ctx.clone();
         self.exit_fullscreen(&ctx);
         self.pip_tile_id = None;
+        self.tile_orientations.clear();
+        self.open_orientation_tile_id = None;
+        self.tile_zooms.clear();
+        self.obs_copied_tile_until = None;
         self.stats_copied_until_ms = 0;
         self.stopped_remote_tiles.clear();
         self.resuming_remote_tiles.clear();
         self.remote_resolutions.clear();
+        self.recv_wait_timers.clear();
         self.remote_video_mailbox.clear();
         if let Ok(mut guard) = self.local_preview_mailbox.lock() {
             guard.clear();
@@ -1157,6 +1629,8 @@ impl GoLiveLiteApp {
             .retain(|k, _| own_av.as_deref() == Some(k.as_str()));
         self.avatar_textures.shrink_to_fit();
         self.avatar_in_flight.clear();
+        self.avatar_lru.retain(|k| own_av.as_deref() == Some(k.as_str()));
+        self.avatar_failed.clear();
 
         self.peers.shrink_to_fit();
         self.chat_messages.shrink_to_fit();
@@ -1332,9 +1806,13 @@ impl GoLiveLiteApp {
             }
         };
 
+        // Os valores efetivos ja passam pelo plano (can_use_*): sem Pro, nunca sai acima do
+        // limite gratuito, mesmo com o config.json editado a mao.
+        self.sanitize_quality_for_plan();
         let (out_w, out_h) = self.current_effective_resolution();
         let target_fps = self.current_effective_fps().clamp(5, 240);
         let bitrate_bps = self.current_effective_bitrate_kbps() * 1000;
+        let quality = (self.config.share_resolution, self.config.share_fps, self.config.share_bitrate);
         let share_audio = self.config.share_audio;
         let peer_ids: Vec<String> = self.peers.iter().map(|p| p.id.clone()).collect();
 
@@ -1629,6 +2107,7 @@ impl GoLiveLiteApp {
             has_audio: share_audio,
             output_width: cap_w,
             output_height: cap_h,
+            quality,
             preview_enabled,
             stop_flag,
             join_handle,
@@ -1680,6 +2159,9 @@ impl GoLiveLiteApp {
         self.texture_pool.remove(&tile_key);
         if self.focused_tile_id.as_deref() == Some(tile_key.as_str()) {
             self.focused_tile_id = None;
+        }
+        if self.hyperfocus_tile_id.as_deref() == Some(tile_key.as_str()) {
+            self.hyperfocus_tile_id = None;
         }
         if self.open_stats_tile_id.as_deref() == Some(tile_key.as_str()) {
             self.close_stats_overlay();
@@ -1840,6 +2322,9 @@ impl GoLiveLiteApp {
             if self.focused_tile_id.as_deref() == Some("self:camera") {
                 self.focused_tile_id = None;
             }
+            if self.hyperfocus_tile_id.as_deref() == Some("self:camera") {
+                self.hyperfocus_tile_id = None;
+            }
             if self.open_stats_tile_id.as_deref() == Some("self:camera") {
                 self.close_stats_overlay();
             }
@@ -1870,6 +2355,24 @@ impl GoLiveLiteApp {
             .send(SignalingCommand::SendChat { text, reply_to });
     }
 
+    #[cfg(feature = "mod_chat_avancado")]
+    pub fn send_gif(&self, url: String, reply_to: Option<ChatReplyTo>) {
+        let _ = self
+            .sig_tx
+            .send(SignalingCommand::SendGif { url, reply_to });
+    }
+
+    #[allow(dead_code)]
+    pub fn effective_chat_auth_token(&self) -> Option<String> {
+        self.config
+            .account_token
+            .as_deref()
+            .or(self.config.guest_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     pub fn send_typing(&self, typing: bool) {
         let _ = self.sig_tx.send(SignalingCommand::SendTyping(typing));
     }
@@ -1879,9 +2382,82 @@ impl GoLiveLiteApp {
             .insert((channel.clone(), peer_id.clone()));
         self.resuming_remote_tiles
             .remove(&(channel.clone(), peer_id.clone()));
+        self.recv_wait_timers
+            .remove(&(channel.clone(), peer_id.clone()));
         let _ = self
             .webrtc_tx
             .send(WebRtcCommand::StopWatchingPeer { channel, peer_id });
+    }
+
+    pub fn request_reconnect_peer(&mut self, channel: String, peer_id: String) {
+        let key = (channel.clone(), peer_id.clone());
+        self.stopped_remote_tiles.remove(&key);
+        self.resuming_remote_tiles.insert(key.clone());
+        self.recv_wait_timers.insert(key, (Instant::now(), 0));
+        self.sync_video_render_policies();
+        let _ = self
+            .webrtc_tx
+            .send(WebRtcCommand::RequestReconnect { channel, peer_id });
+    }
+
+    fn tick_recv_stream_watchdogs(&mut self) -> bool {
+        if self.current_room.is_none() || self.window_hidden {
+            if !self.recv_wait_timers.is_empty() {
+                self.recv_wait_timers.clear();
+            }
+            return false;
+        }
+        let mut waiting: Vec<(String, String)> = Vec::new();
+        for peer in &self.peers {
+            if peer.is_obs() || peer.is_silent_moderator() || peer.ad_paused {
+                continue;
+            }
+            let announces_screen = peer.screen == Some(true)
+                || (peer.screen.is_none()
+                    && peer.sharing
+                    && peer.camera != Some(true)
+                    && peer.files.is_empty());
+            if announces_screen {
+                waiting.push(("screen".to_string(), peer.id.clone()));
+            }
+            if peer.camera == Some(true) {
+                waiting.push(("camera".to_string(), peer.id.clone()));
+            }
+        }
+        waiting.retain(|key| {
+            if self.stopped_remote_tiles.contains(key)
+                || self.remote_resolutions.contains_key(key)
+            {
+                return false;
+            }
+            let tile_id = format!("{}:{}", key.0, key.1);
+            let active_view = self.is_tile_high_priority(&tile_id);
+            self.is_tile_preview_enabled(&tile_id, active_view)
+        });
+
+        self.recv_wait_timers.retain(|k, _| waiting.contains(k));
+        let now = Instant::now();
+        let mut to_reconnect = Vec::new();
+        for key in &waiting {
+            let (started_at, retries) = self
+                .recv_wait_timers
+                .entry(key.clone())
+                .or_insert((now, 0));
+            let elapsed = now.duration_since(*started_at);
+            let due = (*retries == 0 && elapsed >= Duration::from_millis(3500))
+                || (*retries == 1 && elapsed >= Duration::from_secs(8))
+                || (*retries == 2 && elapsed >= Duration::from_secs(15));
+            if due {
+                *retries += 1;
+                to_reconnect.push(key.clone());
+            }
+        }
+        for (channel, peer_id) in to_reconnect {
+            let _ = self
+                .webrtc_tx
+                .send(WebRtcCommand::RequestReconnect { channel, peer_id });
+        }
+        !waiting.is_empty()
     }
 
     pub fn prune_stopped_peer_channels(&mut self, peer: &PeerInfo, ctx: Option<&egui::Context>) {
@@ -1922,6 +2498,9 @@ impl GoLiveLiteApp {
             self.enabled_grid_preview_tiles.remove(&tile_id);
             if self.focused_tile_id.as_deref() == Some(tile_id.as_str()) {
                 self.focused_tile_id = None;
+            }
+            if self.hyperfocus_tile_id.as_deref() == Some(tile_id.as_str()) {
+                self.hyperfocus_tile_id = None;
             }
             if self.pip_tile_id.as_deref() == Some(tile_id.as_str()) {
                 self.pip_tile_id = None;
@@ -2090,9 +2669,208 @@ impl GoLiveLiteApp {
             MOD_FERRAMENTAS => cfg!(feature = "mod_ferramentas"),
             MOD_PERMISSOES_CHAMADA => cfg!(feature = "mod_permissoes_chamada"),
             MOD_PERFIL => cfg!(feature = "mod_perfil"),
+            MOD_MENSAGENS => cfg!(feature = "mod_mensagens"),
+            MOD_GRUPOS => cfg!(feature = "mod_grupos"),
+            MOD_TEMAS => cfg!(feature = "mod_temas"),
+            MOD_LOJA => cfg!(feature = "mod_loja"),
+            MOD_PAGINAS_GOLIVE => cfg!(feature = "mod_paginas_golive"),
+            MOD_GRAVACAO => cfg!(feature = "mod_gravacao"),
+            MOD_MIDIA_SALA => cfg!(feature = "mod_midia_sala"),
+            MOD_CONTROLE_REMOTO => cfg!(feature = "mod_controle_remoto"),
+            MOD_CHAT_AVANCADO => cfg!(feature = "mod_chat_avancado"),
             _ => false,
         };
         compiled && self.config.has_modification(mod_id)
+    }
+
+    pub fn join_room_by_handle(&mut self, raw: &str) {
+        let handle = room_handle_from_input(raw);
+        if handle.is_empty() {
+            return;
+        }
+        if self.current_room.is_some() {
+            self.leave_room();
+        }
+        self.room_docked = false;
+        self.room_input = handle.clone();
+        self.join_room_handle(handle);
+    }
+
+    pub fn send_ws_json(&self, payload: serde_json::Value) {
+        let _ = self.sig_tx.send(SignalingCommand::SendRawJson(payload));
+    }
+
+    pub fn refresh_account_and_ws(&mut self) {
+        if let Some(tok) = self.config.account_token.clone() {
+            let ws = signaling_ws_url();
+            let atx = self.auth_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            let tok_thread = tok.clone();
+            std::thread::Builder::new()
+                .name("golive-acct-sync".into())
+                .spawn(move || {
+                    match fetch_me(&ws, &tok_thread) {
+                        Ok(acc) => {
+                            let _ = atx.send(AuthTaskResult::MeOk(acc));
+                        }
+                        Err(_) => {
+                            let _ = atx.send(AuthTaskResult::MeErr);
+                        }
+                    }
+                    ctx.request_repaint();
+                })
+                .ok();
+            let _ = self.sig_tx.send(SignalingCommand::Connect {
+                ws_url: signaling_ws_url(),
+                name: self.effective_name().to_string(),
+                client_id: self.config.client_id.clone(),
+                token: Some(tok),
+                install_id: self.config.install_id.clone(),
+                device_id: self.config.device_id.clone(),
+            });
+        }
+    }
+
+    pub fn refresh_modifications_catalog(&mut self) {
+        if self.mod_manager_loading {
+            return;
+        }
+        self.mod_manager_loading = true;
+        let base = crate::net::protocol::signaling_http_base(&signaling_ws_url());
+        let tx = self.mod_mgr_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-mod-cat".into())
+            .spawn(move || {
+                let list = crate::net::updater::fetch_modifications_catalog(&base);
+                let _ = tx.send(ModMgrEvent::CatalogLoaded(list));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn apply_modifications_and_switch(&mut self, ctx: &egui::Context) {
+        let selected: Vec<String> = self.mod_selection_draft.iter().cloned().collect();
+        let catalog = if self.mod_catalog.is_empty() {
+            crate::net::updater::builtin_mod_catalog_fallback()
+        } else {
+            self.mod_catalog.clone()
+        };
+        match crate::net::updater::apply_modifications_selection(&selected, &catalog) {
+            Ok(crate::net::updater::ModsApplyOutcome::AppliedInPlace) => {
+                self.config.enabled_modifications = selected;
+                self.config.save();
+                self.sync_modifications_runtime(ctx);
+                self.mod_manager_status = Some("Modificacoes aplicadas na hora!".to_string());
+            }
+            Ok(crate::net::updater::ModsApplyOutcome::NeedsBinarySwitch { want_mods }) => {
+                self.config.enabled_modifications = selected;
+                self.config.save();
+                self.sync_modifications_runtime(ctx);
+                self.mod_manager_loading = true;
+                self.mod_manager_status = Some(if want_mods {
+                    "Baixando versao com suporte a modificacoes...".to_string()
+                } else {
+                    "Baixando nucleo puro ultra-leve...".to_string()
+                });
+                let base = crate::net::protocol::signaling_http_base(&signaling_ws_url());
+                let tx = self.mod_mgr_tx.clone();
+                let ctx_c = ctx.clone();
+                std::thread::Builder::new()
+                    .name("golive-mod-switch".into())
+                    .spawn(move || {
+                        let res = crate::net::updater::fetch_binary_switch_target(&base, want_mods);
+                        let _ = tx.send(ModMgrEvent::BinarySwitchReady(res));
+                        ctx_c.request_repaint();
+                    })
+                    .ok();
+            }
+            Err(e) => {
+                self.mod_manager_status = Some(format!("Erro ao aplicar: {e}"));
+            }
+        }
+    }
+
+    pub fn sync_modifications_runtime(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        let want_mods = !self.config.enabled_modifications.is_empty();
+        self.shared_want_mods.store(want_mods, Ordering::Relaxed);
+        if let Ok(mut mods) = self.shared_installed_mods.lock() {
+            *mods = self.config.enabled_modifications.clone();
+        }
+        let _ = self.sig_tx.send(SignalingCommand::UpdateLiteMods(
+            self.config.enabled_modifications.clone(),
+        ));
+
+        #[cfg(feature = "mod_amigos")]
+        if !self.has_modification(MOD_AMIGOS) {
+            if self.amigos.take().is_some() {
+                self.send_tool_json(serde_json::json!({ "type": "presence-watch", "ids": [] }));
+            }
+        } else if self.logged_account.is_some() && self.amigos.is_none() {
+            self.start_amigos();
+        }
+        #[cfg(feature = "mod_ferramentas")]
+        if !self.has_modification(MOD_FERRAMENTAS) {
+            self.room_tools = None;
+        } else if self.room_tools.is_none() {
+            self.room_tools = Some(Box::new(RoomToolsState::new()));
+        }
+        #[cfg(feature = "mod_permissoes_chamada")]
+        if !self.has_modification(MOD_PERMISSOES_CHAMADA) {
+            self.manage_room_mod = None;
+        } else if self.manage_room_mod.is_none() {
+            self.manage_room_mod = Some(Box::new(ManageRoomModState::new()));
+        }
+        #[cfg(feature = "mod_perfil")]
+        if !self.has_modification(MOD_PERFIL) {
+            self.profile_mod = None;
+        } else if self.profile_mod.is_none() {
+            self.profile_mod = Some(Box::new(ProfileModState::new()));
+        }
+        #[cfg(feature = "mod_temas")]
+        if !self.has_modification(MOD_TEMAS) {
+            self.themes_mod = None;
+            crate::ui::theme::apply_golive_theme(ctx);
+        }
+        #[cfg(feature = "mod_loja")]
+        if !self.has_modification(MOD_LOJA) {
+            self.store_mod = None;
+        }
+        #[cfg(feature = "mod_paginas_golive")]
+        if !self.has_modification(MOD_PAGINAS_GOLIVE) {
+            self.pages_mod = None;
+        }
+        #[cfg(feature = "mod_mensagens")]
+        if !self.has_modification(MOD_MENSAGENS) {
+            self.dm_mod = None;
+        }
+        #[cfg(feature = "mod_grupos")]
+        if !self.has_modification(MOD_GRUPOS) {
+            self.groups_mod = None;
+        }
+        #[cfg(feature = "mod_gravacao")]
+        if !self.has_modification(MOD_GRAVACAO) {
+            if let Some(mut rec) = self.recording_mod.take() {
+                if let Some(notice) = rec.stop() {
+                    self.send_ws_json(notice);
+                }
+                rec.shutdown(&self.mixer, &self.mic);
+            }
+        }
+        #[cfg(feature = "mod_midia_sala")]
+        if !self.has_modification(MOD_MIDIA_SALA) {
+            self.room_media_mod = None;
+        }
+        #[cfg(feature = "mod_controle_remoto")]
+        if !self.has_modification(MOD_CONTROLE_REMOTO) {
+            self.remote_ctrl_mod = None;
+        }
+        #[cfg(feature = "mod_chat_avancado")]
+        if !self.has_modification(MOD_CHAT_AVANCADO) {
+            self.chat_adv = None;
+        }
+        crate::win_tray::trim_process_working_set();
     }
 
     pub fn has_active_media_tools(&self) -> bool {
@@ -2202,22 +2980,63 @@ impl GoLiveLiteApp {
         if !self.has_modification(MOD_PERFIL) || user_id.trim().is_empty() {
             return;
         }
+        let is_self = self
+            .logged_account
+            .as_ref()
+            .is_some_and(|a| a.id == user_id);
+        let ws = signaling_ws_url();
+        let tok = self.config.account_token.clone();
+        let mtx = self.meta_tx.clone();
+        let ctx = self.egui_ctx.clone();
+
         let Some(ref mut prof) = self.profile_mod else {
             return;
         };
         prof.open_profile_target = Some(ProfileTarget::Account(user_id.clone()));
         prof.profile_error = None;
         prof.profile_loading_id = Some(user_id.clone());
+        prof.editing_self = false;
+        prof.action_status = None;
+        prof.comment_draft.clear();
 
-        let ws = signaling_ws_url();
-        let tok = self.config.account_token.clone();
-        let mtx = self.meta_tx.clone();
-        let ctx = self.egui_ctx.clone();
+        if !prof.badges_requested {
+            prof.badges_requested = true;
+            let tx = prof.action_tx.clone();
+            let ws_b = ws.clone();
+            let tok_b = tok.clone();
+            let ctx_b = ctx.clone();
+            std::thread::Builder::new()
+                .name("golive-badges".into())
+                .spawn(move || {
+                    let res = crate::net::auth::fetch_badges_catalog(&ws_b, tok_b.as_deref());
+                    let _ = tx.send(ProfileModActionEvent::BadgesLoaded(res));
+                    ctx_b.request_repaint();
+                })
+                .ok();
+        }
+        if is_self {
+            if let Some(ref t) = tok {
+                let tx = prof.action_tx.clone();
+                let ws_p = ws.clone();
+                let t_p = t.clone();
+                let ctx_p = ctx.clone();
+                std::thread::Builder::new()
+                    .name("golive-comment-privacy".into())
+                    .spawn(move || {
+                        let res = crate::net::auth::get_profile_comment_privacy(&ws_p, &t_p);
+                        let _ = tx.send(ProfileModActionEvent::PrivacyLoaded(res));
+                        ctx_p.request_repaint();
+                    })
+                    .ok();
+            }
+        }
+
+        let uid = user_id.clone();
         std::thread::Builder::new()
             .name("golive-profile".into())
             .spawn(move || {
-                let res = fetch_user_profile(&ws, &user_id, tok.as_deref());
-                let _ = mtx.send(MetaFeedEvent::UserProfileLoaded(user_id, res));
+                let res = fetch_user_profile(&ws, &uid, tok.as_deref());
+                let _ = mtx.send(MetaFeedEvent::UserProfileLoaded(uid, res));
                 ctx.request_repaint();
             })
             .ok();
@@ -2234,6 +3053,14 @@ impl GoLiveLiteApp {
         prof.open_profile_target = Some(ProfileTarget::Guest { name, avatar_url });
         prof.profile_loading_id = None;
         prof.profile_error = None;
+    }
+
+    pub fn open_pro_page(&mut self, ctx: &egui::Context) {
+        let tok = self.config.account_token.clone();
+        let page = self
+            .pro_page
+            .get_or_insert_with(|| Box::new(crate::ui::pro_view::ProPageState::new()));
+        page.open(tok, ctx);
     }
 
     #[cfg(feature = "mod_perfil")]
@@ -2278,13 +3105,14 @@ impl GoLiveLiteApp {
         if raw.is_empty() {
             return None;
         }
-        let full = resolve_media_url(raw)?;
+        // Sem o fragmento (`#shape=square&deco=...` do avatar): nao faz parte da imagem.
+        let full = resolve_media_url(raw.split('#').next().unwrap_or(raw))?;
 
         let prof = self.profile_mod.as_mut()?;
         if let Some(tex) = prof.profile_banner_textures.get(&full) {
             return Some(tex.id());
         }
-        if prof.profile_banner_textures.len() >= 4 || !prof.profile_banner_in_flight.insert(full.clone()) {
+        if prof.profile_banner_textures.len() >= 6 || !prof.profile_banner_in_flight.insert(full.clone()) {
             return None;
         }
 
@@ -2295,7 +3123,10 @@ impl GoLiveLiteApp {
             .spawn(move || {
                 let res = crate::net::auth::build_http_agent(Duration::from_secs(5))
                     .and_then(|agent| crate::net::auth::fetch_image_bytes(&agent, &full))
-                    .and_then(|bytes| crate::media::image_decode::decode_image_to_rgba(&bytes, 520, 180));
+                    // Banner `h-32` na largura do cartao (ate 672 px) com `background-size: cover`
+                    // e o avatar quadrado de 96 px: ate 1024x448 cobre os dois em telas HiDPI.
+                    // As texturas saem da memoria quando o perfil fecha.
+                    .and_then(|bytes| crate::media::image_decode::decode_image_to_rgba(&bytes, 1024, 448));
                 match res {
                     Ok((width, height, rgba)) => {
                         let _ = mtx.send(MetaFeedEvent::ProfileBannerReady {
@@ -2378,14 +3209,33 @@ impl GoLiveLiteApp {
         let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.default_avatar_texture_id();
         };
-        let Some(full) = resolve_media_url(raw) else {
+        let is_square = raw.contains("shape=square");
+        let Some(http_url) = resolve_media_url(raw.split('#').next().unwrap_or(raw)) else {
             return self.default_avatar_texture_id();
         };
+        let cache_key = if is_square {
+            format!("{http_url}#sq")
+        } else {
+            http_url.clone()
+        };
 
-        if let Some(tex) = self.avatar_textures.get(&full) {
-            return Some(tex.id());
+        if let Some(tex) = self.avatar_textures.get(&cache_key) {
+            let id = tex.id();
+            if self.avatar_lru.back() != Some(&cache_key) {
+                self.avatar_lru.retain(|k| k != &cache_key);
+                self.avatar_lru.push_back(cache_key);
+            }
+            return Some(id);
         }
-        if self.avatar_textures.len() >= 20 || !self.avatar_in_flight.insert(full.clone()) {
+        if self
+            .avatar_failed
+            .get(&cache_key)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+        {
+            return self.default_avatar_texture_id();
+        }
+        // No maximo 4 downloads ao mesmo tempo; os outros entram nos proximos quadros.
+        if self.avatar_in_flight.len() >= 4 || !self.avatar_in_flight.insert(cache_key.clone()) {
             return self.default_avatar_texture_id();
         }
 
@@ -2395,28 +3245,92 @@ impl GoLiveLiteApp {
             .name("golive-avatar".into())
             .spawn(move || {
                 let res = crate::net::auth::build_http_agent(Duration::from_secs(5))
-                    .and_then(|agent| crate::net::auth::fetch_image_bytes(&agent, &full))
+                    .and_then(|agent| crate::net::auth::fetch_image_bytes(&agent, &http_url))
                     .and_then(|bytes| crate::media::image_decode::decode_image_to_rgba(&bytes, 96, 96))
                     .map(|(rw, rh, r_rgba)| {
-                        crate::media::image_decode::crop_and_mask_circle_rgba(rw, rh, &r_rgba)
+                        if is_square {
+                            crate::media::image_decode::crop_square_rgba(rw, rh, &r_rgba)
+                        } else {
+                            crate::media::image_decode::crop_and_mask_circle_rgba(rw, rh, &r_rgba)
+                        }
                     });
                 match res {
                     Ok((width, height, rgba)) => {
                         let _ = mtx.send(MetaFeedEvent::AvatarReady {
-                            url: full,
+                            url: cache_key,
                             width,
                             height,
                             rgba,
                         });
                     }
                     Err(_) => {
-                        let _ = mtx.send(MetaFeedEvent::AvatarFailed { url: full });
+                        let _ = mtx.send(MetaFeedEvent::AvatarFailed { url: cache_key });
                     }
                 }
                 ctx.request_repaint();
             })
             .ok();
         self.default_avatar_texture_id()
+    }
+
+    pub fn refresh_logged_account_and_ws(&self, ctx: &egui::Context) {
+        let Some(tok) = self.config.account_token.clone() else {
+            return;
+        };
+        let ws = signaling_ws_url();
+        let atx = self.auth_tx.clone();
+        let c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-me-refresh".into())
+            .spawn(move || {
+                if let Ok(acc) = fetch_me(&ws, &tok) {
+                    let _ = atx.send(AuthTaskResult::MeOk(acc));
+                    c.request_repaint();
+                }
+            })
+            .ok();
+    }
+
+/// Uma imagem da rede como textura (sem recorte), no maximo `max_px` de lado. `None` ate chegar.
+/// Como `resolve_and_load_image`, com o tamanho da imagem (para manter a proporcao).
+    pub fn resolve_image_sized(&mut self, raw_url: &str, max_px: u32) -> Option<(egui::TextureId, egui::Vec2)> {
+        let id = self.resolve_and_load_image(raw_url, max_px)?;
+        let full = resolve_media_url(raw_url.trim())?;
+        self.image_textures.get(&full).map(|t| (id, t.size_vec2()))
+    }
+
+    pub fn resolve_and_load_image(&mut self, raw_url: &str, max_px: u32) -> Option<egui::TextureId> {
+        let full = resolve_media_url(raw_url.trim())?;
+        if let Some(tex) = self.image_textures.get(&full) {
+            let id = tex.id();
+            if self.image_lru.back() != Some(&full) {
+                self.image_lru.retain(|k| k != &full);
+                self.image_lru.push_back(full);
+            }
+            return Some(id);
+        }
+        if self.image_failed.get(&full).is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+            return None;
+        }
+        if self.image_in_flight.len() >= 4 || !self.image_in_flight.insert(full.clone()) {
+            return None;
+        }
+        let mtx = self.meta_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-image".into())
+            .spawn(move || {
+                let res = crate::net::auth::build_http_agent(Duration::from_secs(6))
+                    .and_then(|agent| crate::net::auth::fetch_image_bytes(&agent, &full))
+                    .and_then(|bytes| crate::media::image_decode::decode_image_to_rgba(&bytes, max_px, max_px));
+                let _ = match res {
+                    Ok((width, height, rgba)) => mtx.send(MetaFeedEvent::ImageReady { url: full, width, height, rgba }),
+                    Err(_) => mtx.send(MetaFeedEvent::ImageFailed { url: full }),
+                };
+                ctx.request_repaint();
+            })
+            .ok();
+        None
     }
 
     pub fn click_partner_cta(&self, partner: &crate::net::protocol::PartnerCardData) {
@@ -2444,6 +3358,26 @@ impl GoLiveLiteApp {
         let url = self.room_invite_url();
         ctx.copy_text(url);
         self.room_link_copied_until_ms = now_epoch_ms() + 2000;
+    }
+
+    pub fn copy_obs_source_url(&mut self, tile: &MediaTileEntry, ctx: &egui::Context) {
+        let room = self.current_room.as_deref().unwrap_or("").trim();
+        let export_id = if tile.is_self {
+            let self_id = self.self_user_id.as_deref().or(self.self_id.as_deref());
+            match (tile.channel.as_deref(), self_id) {
+                (Some(ch), Some(sid)) => format!("{}:{}", ch, sid),
+                _ => tile.tile_id.clone(),
+            }
+        } else {
+            tile.tile_id.clone()
+        };
+        let url = if room.is_empty() {
+            "https://golive.nemtudo.me".to_string()
+        } else {
+            format!("https://golive.nemtudo.me/stream/{}/{}", room, export_id)
+        };
+        ctx.copy_text(url);
+        self.obs_copied_tile_until = Some((tile.tile_id.clone(), now_epoch_ms() + 2000));
     }
 
     fn ensure_partner_images_loaded(&mut self) {
@@ -2515,10 +3449,42 @@ impl GoLiveLiteApp {
             .ok();
     }
 
+    pub fn is_tile_actively_recording(&self, tile_id: &str) -> bool {
+        #[cfg(feature = "mod_gravacao")]
+        {
+            return self
+                .recording_mod
+                .as_ref()
+                .is_some_and(|r| r.is_recording_tile(tile_id));
+        }
+        #[cfg(not(feature = "mod_gravacao"))]
+        {
+            let _ = tile_id;
+            false
+        }
+    }
+
+    pub fn is_tile_recording_or_clipping(&self, tile_id: &str) -> bool {
+        #[cfg(feature = "mod_gravacao")]
+        {
+            return self
+                .recording_mod
+                .as_ref()
+                .is_some_and(|r| r.wants_video_for(tile_id));
+        }
+        #[cfg(not(feature = "mod_gravacao"))]
+        {
+            let _ = tile_id;
+            false
+        }
+    }
+
     pub fn is_tile_high_priority(&self, tile_id: &str) -> bool {
         self.focused_tile_id.as_deref() == Some(tile_id)
+            || self.hyperfocus_tile_id.as_deref() == Some(tile_id)
             || self.fullscreen_tile_id.as_deref() == Some(tile_id)
             || self.pip_tile_id.as_deref() == Some(tile_id)
+            || self.is_tile_actively_recording(tile_id)
     }
 
     pub fn enter_fullscreen(&mut self, tile_id: String, ctx: &egui::Context) {
@@ -2574,6 +3540,9 @@ impl GoLiveLiteApp {
     }
 
     pub fn is_tile_preview_enabled(&self, tile_id: &str, is_focused: bool) -> bool {
+        if self.is_tile_recording_or_clipping(tile_id) {
+            return true;
+        }
         should_enable_tile_preview(
             is_focused,
             self.fullscreen_tile_id.as_deref() == Some(tile_id),
@@ -2648,7 +3617,7 @@ impl GoLiveLiteApp {
     }
 
     pub fn sync_video_render_policies(&mut self) {
-        if self.window_hidden && self.pip_tile_id.is_none() {
+        if (self.window_hidden || self.room_docked) && self.pip_tile_id.is_none() {
             for w in &self.active_screen_slots {
                 w.preview_enabled.store(false, Ordering::Relaxed);
             }
@@ -2720,6 +3689,7 @@ impl GoLiveLiteApp {
             let stopped = self.stopped_remote_tiles.contains(&(ch.clone(), pid.clone()));
             if !stopped
                 && (self.is_tile_high_priority(&tile_id)
+                    || self.is_tile_recording_or_clipping(&tile_id)
                     || self.config.grid_video_preview
                     || self.enabled_grid_preview_tiles.contains(&tile_id))
             {
@@ -2741,11 +3711,13 @@ impl GoLiveLiteApp {
             };
             let high_prio = self.is_tile_high_priority(&tile_id);
             let stopped = self.stopped_remote_tiles.contains(&(ch.clone(), pid.clone()));
+            let rec_or_clip = self.is_tile_recording_or_clipping(&tile_id);
             let mode = if stopped {
                 VIEW_POLICY_HIDDEN
             } else if high_prio {
                 VIEW_POLICY_FOCUSED
-            } else if self.config.grid_video_preview
+            } else if rec_or_clip
+                || self.config.grid_video_preview
                 || self.enabled_grid_preview_tiles.contains(&tile_id)
             {
                 grid_policy
@@ -2971,7 +3943,9 @@ impl GoLiveLiteApp {
         if self.has_modification(MOD_FERRAMENTAS) {
             if let Some(ref tools) = self.room_tools {
                 for tool in &tools.tools {
-                    if crate::net::room_tools::is_media_tool_kind(&tool.kind) {
+                    if crate::net::room_tools::is_media_tool_kind(&tool.kind)
+                        && !tools.hidden_for_me.contains(&tool.id)
+                    {
                         tiles.push(MediaTileEntry {
                             tile_id: format!("tool:{}", tool.id),
                             texture_key: format!("tool:{}", tool.id),
@@ -3114,6 +4088,39 @@ impl GoLiveLiteApp {
             }
         }
 
+        // -0.5 Eventos do gerenciador in-app de modificacoes
+        while let Ok(mev) = self.mod_mgr_rx.try_recv() {
+            match mev {
+                ModMgrEvent::CatalogLoaded(list) => {
+                    self.mod_manager_loading = false;
+                    self.mod_catalog = list;
+                }
+                ModMgrEvent::BinarySwitchReady(Ok(upd)) => {
+                    self.mod_manager_loading = false;
+                    self.mod_manager_status = Some(format!(
+                        "Baixando executavel v{}...",
+                        upd.version
+                    ));
+                    self.start_update_install(&upd);
+                }
+                ModMgrEvent::BinarySwitchReady(Err(e)) => {
+                    self.mod_manager_loading = false;
+                    self.mod_manager_status = Some(e);
+                }
+                ModMgrEvent::ModsAutoUpdated(names) => {
+                    if !names.is_empty() {
+                        self.mod_manager_status = Some(format!(
+                            "Modificacoes atualizadas automaticamente: {}",
+                            names.join(", ")
+                        ));
+                        if self.show_app_system_modal {
+                            self.refresh_modifications_catalog();
+                        }
+                    }
+                }
+            }
+        }
+
         // 0. Feeds de Top Warns, Contador Online e Anuncios de Parceiros
         while let Ok(ev) = self.meta_rx.try_recv() {
             match ev {
@@ -3183,6 +4190,7 @@ impl GoLiveLiteApp {
                 }
                 MetaFeedEvent::AccountPointsOk(acc) => {
                     self.logged_account = Some(acc);
+                    self.enforce_plan_limits();
                 }
                 MetaFeedEvent::AvatarReady {
                     url,
@@ -3191,21 +4199,48 @@ impl GoLiveLiteApp {
                     rgba,
                 } => {
                     self.avatar_in_flight.remove(&url);
-                    if self.avatar_textures.len() < 32 {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [width as usize, height as usize],
-                            &rgba,
-                        );
-                        let handle = ctx.load_texture(
-                            format!("golive_av_{}", self.avatar_textures.len()),
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.avatar_textures.insert(url, handle);
+                    // 64 avatares de 96x96 = ~2,4 MB. Cheio: sai o usado ha mais tempo (antes,
+                    // passando de 32 a imagem era descartada e baixada de novo sem parar).
+                    while self.avatar_textures.len() >= 64 {
+                        let Some(old) = self.avatar_lru.pop_front() else { break };
+                        self.avatar_textures.remove(&old);
                     }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    let handle = ctx.load_texture(format!("golive_av:{url}"), image, egui::TextureOptions::LINEAR);
+                    self.avatar_failed.remove(&url);
+                    self.avatar_lru.retain(|k| k != &url);
+                    self.avatar_lru.push_back(url.clone());
+                    self.avatar_textures.insert(url, handle);
+                }
+                MetaFeedEvent::ImageReady { url, width, height, rgba } => {
+                    self.image_in_flight.remove(&url);
+                    while self.image_textures.len() >= 96 {
+                        let Some(old) = self.image_lru.pop_front() else { break };
+                        self.image_textures.remove(&old);
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+                    let handle = ctx.load_texture(format!("golive_img:{url}"), image, egui::TextureOptions::LINEAR);
+                    self.image_failed.remove(&url);
+                    self.image_lru.retain(|k| k != &url);
+                    self.image_lru.push_back(url.clone());
+                    self.image_textures.insert(url, handle);
+                }
+                MetaFeedEvent::ImageFailed { url } => {
+                    self.image_in_flight.remove(&url);
+                    if self.image_failed.len() > 256 {
+                        self.image_failed.clear();
+                    }
+                    self.image_failed.insert(url, std::time::Instant::now());
                 }
                 MetaFeedEvent::AvatarFailed { url } => {
                     self.avatar_in_flight.remove(&url);
+                    if self.avatar_failed.len() > 256 {
+                        self.avatar_failed.clear();
+                    }
+                    self.avatar_failed.insert(url, std::time::Instant::now());
                 }
                 #[cfg(feature = "mod_perfil")]
                 MetaFeedEvent::UserProfileLoaded(uid, res) => {
@@ -3256,9 +4291,9 @@ impl GoLiveLiteApp {
                 }
                 #[cfg(feature = "mod_perfil")]
                 MetaFeedEvent::ProfileBannerFailed { url } => {
-                    if let Some(ref mut prof_st) = self.profile_mod {
-                        prof_st.profile_banner_in_flight.remove(&url);
-                    }
+                    // Fica marcado ate o perfil fechar: tirar daqui fazia baixar de novo a cada
+                    // quadro uma imagem que ja falhou.
+                    let _ = url;
                 }
                 MetaFeedEvent::ShareThumbReady {
                     gen,
@@ -3324,18 +4359,33 @@ impl GoLiveLiteApp {
                     self.login_in_flight = false;
                     self.login_error = None;
                     self.login_password.clear();
+                    // Conta criada (ou login): o formulario e o modal fecham.
+                    if self.signup.take().is_some() {
+                        self.show_login_box = false;
+                    }
                     self.config.account_token = Some(tok.clone());
                     self.config.save();
                     if let Ok(mut guard) = self.shared_account_token.lock() {
                         *guard = Some(tok.clone());
                     }
                     self.logged_account = Some(acc);
+                    self.enforce_plan_limits();
                     #[cfg(feature = "mod_amigos")]
                     self.start_amigos();
+                    #[cfg(feature = "mod_mensagens")]
+                    if self.has_modification(MOD_MENSAGENS) {
+                        self.dm_mod
+                            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+                            .sync_on_login(tok.clone(), ctx);
+                    }
                     let ws = signaling_ws_url();
                     let wtx = self.webrtc_tx.clone();
+                    let ice_cache = Arc::clone(&self.ice_servers_cache);
                     std::thread::spawn(move || {
                         let ice = fetch_ice_servers(&ws, Some(&tok));
+                        if let Ok(mut g) = ice_cache.lock() {
+                            *g = ice.clone();
+                        }
                         let _ = wtx.send(WebRtcCommand::SetIceServers(ice));
                     });
                 }
@@ -3343,10 +4393,36 @@ impl GoLiveLiteApp {
                     self.login_in_flight = false;
                     self.login_error = Some(e);
                 }
+                AuthTaskResult::RegisterErr(e) => {
+                    if let Some(f) = self.signup.as_mut() {
+                        f.in_flight = false;
+                        f.form_error = Some(e);
+                    }
+                }
+                AuthTaskResult::UsernameCheck { username, answer } => {
+                    if let Some(f) = self.signup.as_mut() {
+                        if f.check_in_flight.as_deref() == Some(username.as_str()) {
+                            f.check_in_flight = None;
+                        }
+                        match answer {
+                            Some((valid, free)) => f.check = Some((username, valid, free)),
+                            None => f.check_failed = Some(username),
+                        }
+                    }
+                }
                 AuthTaskResult::MeOk(acc) => {
                     self.logged_account = Some(acc);
+                    self.enforce_plan_limits();
                     #[cfg(feature = "mod_amigos")]
                     self.start_amigos();
+                    #[cfg(feature = "mod_mensagens")]
+                    if self.has_modification(MOD_MENSAGENS) {
+                        if let Some(tok) = self.config.account_token.clone() {
+                            self.dm_mod
+                                .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+                                .sync_on_login(tok, ctx);
+                        }
+                    }
                 }
                 AuthTaskResult::MeErr => {
                     self.config.account_token = None;
@@ -3386,6 +4462,17 @@ impl GoLiveLiteApp {
                     .any(|w| w.slot == tick.slot);
             if still_active {
                 let key = format!("self:{}", tick.slot);
+                #[cfg(feature = "mod_gravacao")]
+                if let Some(ref rec) = self.recording_mod {
+                    if rec.wants_video_for(&key) {
+                        rec.push_video_frame_rgba(
+                            &key,
+                            tick.width as u32,
+                            tick.height as u32,
+                            &tick.rgba,
+                        );
+                    }
+                }
                 self.texture_pool
                     .update_texture(ctx, &key, tick.width, tick.height, &tick.rgba);
                 any_video_updated = true;
@@ -3437,6 +4524,17 @@ impl GoLiveLiteApp {
             } else {
                 format!("{}:{}", frame.channel, frame.peer_id)
             };
+            #[cfg(feature = "mod_gravacao")]
+            if let Some(ref rec) = self.recording_mod {
+                if rec.wants_video_for(&tile_id) {
+                    rec.push_video_frame_color32(
+                        &tile_id,
+                        frame.width as u32,
+                        frame.height as u32,
+                        &frame.pixels,
+                    );
+                }
+            }
             let active_view = self.is_tile_high_priority(&tile_id);
             if self.is_tile_preview_enabled(&tile_id, active_view) {
                 self.texture_pool.update_color_image(
@@ -3455,6 +4553,8 @@ impl GoLiveLiteApp {
                 (frame.orig_width, frame.orig_height),
             );
             self.resuming_remote_tiles
+                .remove(&(frame.channel.clone(), frame.peer_id.clone()));
+            self.recv_wait_timers
                 .remove(&(frame.channel, frame.peer_id));
         }
         if any_video_updated && self.pip_tile_id.is_some() {
@@ -3510,6 +4610,8 @@ impl GoLiveLiteApp {
                     capture_protected,
                     capture_watermark,
                     permissions,
+                    room_theme,
+                    room_location,
                     ..
                 } => {
                     let _ = self
@@ -3533,6 +4635,8 @@ impl GoLiveLiteApp {
                     self.room_capture_protected = capture_protected;
                     self.room_capture_watermark = capture_watermark;
                     self.room_permissions = permissions;
+                    self.room_theme_id = room_theme;
+                    self.room_location = room_location;
                     if capture_protected {
                         let blocked_room = self.current_room.clone().unwrap_or_default();
                         self.leave_room();
@@ -3610,6 +4714,7 @@ impl GoLiveLiteApp {
                     self.remote_resolutions.retain(|(_, p), _| p != &id);
                     self.stopped_remote_tiles.retain(|(_, p)| p != &id);
                     self.resuming_remote_tiles.retain(|(_, p)| p != &id);
+                    self.recv_wait_timers.retain(|(_, p), _| p != &id);
                     let suffix = format!(":{}", id);
                     self.enabled_grid_preview_tiles
                         .retain(|tid| !tid.ends_with(&suffix));
@@ -3619,6 +4724,13 @@ impl GoLiveLiteApp {
                         .is_some_and(|tid| tid.ends_with(&suffix))
                     {
                         self.focused_tile_id = None;
+                    }
+                    if self
+                        .hyperfocus_tile_id
+                        .as_deref()
+                        .is_some_and(|tid| tid.ends_with(&suffix))
+                    {
+                        self.hyperfocus_tile_id = None;
                     }
                     if self
                         .pip_tile_id
@@ -3765,6 +4877,8 @@ impl GoLiveLiteApp {
                     capture_protected,
                     capture_watermark,
                     permissions,
+                    room_theme,
+                    room_location,
                 } => {
                     self.room_owner_id = owner_id;
                     self.room_admins = admins;
@@ -3778,6 +4892,8 @@ impl GoLiveLiteApp {
                     self.room_capture_protected = capture_protected;
                     self.room_capture_watermark = capture_watermark;
                     self.room_permissions = permissions;
+                    self.room_theme_id = room_theme;
+                    self.room_location = room_location;
                     if capture_protected {
                         let blocked_room = self.current_room.clone().unwrap_or_default();
                         self.leave_room();
@@ -3821,6 +4937,65 @@ impl GoLiveLiteApp {
                             self.wb_image_textures.shrink_to_fit();
                         }
                         crate::win_tray::trim_process_working_set();
+                    }
+                }
+                #[cfg(feature = "mod_mensagens")]
+                SignalingEvent::DmOrCallEvent(val) => {
+                    if self.has_modification(MOD_MENSAGENS) {
+                        let tok = self.config.account_token.clone();
+                        let join_room = self
+                            .dm_mod
+                            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
+                            .handle_ws_event(val, tok, ctx);
+                        if let Some(rn) = join_room {
+                            self.join_room_by_handle(&rn);
+                        }
+                    }
+                }
+                #[cfg(feature = "mod_grupos")]
+                SignalingEvent::GroupEvent(val) => {
+                    if self.has_modification(MOD_GRUPOS) {
+                        let tok = self.config.account_token.clone();
+                        self.groups_mod
+                            .get_or_insert_with(|| Box::new(crate::ui::groups_view::GroupsModState::new()))
+                            .handle_ws_event(val, tok, ctx);
+                    }
+                }
+                #[cfg(feature = "mod_temas")]
+                SignalingEvent::ThemeLiked(_) => {}
+                #[cfg(feature = "mod_loja")]
+                SignalingEvent::StoreGiftEvent(_) => {
+                    if self.has_modification(MOD_LOJA) {
+                        self.refresh_account_and_ws();
+                    }
+                }
+                #[cfg(feature = "mod_gravacao")]
+                SignalingEvent::RecordingNotice {
+                    from,
+                    name,
+                    channel,
+                    on,
+                } => {
+                    if self.has_modification(MOD_GRAVACAO) {
+                        self.recording_mod
+                            .get_or_insert_with(|| {
+                                Box::new(crate::media::recorder::RecordingModState::new())
+                            })
+                            .handle_notice(from, name, channel, on);
+                    }
+                }
+                #[cfg(feature = "mod_controle_remoto")]
+                SignalingEvent::RemoteOrTranscriptEvent(val) => {
+                    if self.has_modification(MOD_CONTROLE_REMOTO) {
+                        let allowed =
+                            self.is_room_manager() || self.room_permissions.transcript;
+                        let peers = self.peers.clone();
+                        let ice = self.ice_servers_snapshot();
+                        self.remote_ctrl_mod
+                            .get_or_insert_with(|| {
+                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
+                            })
+                            .handle_ws_event(val, &peers, allowed, &ice, &self.sig_tx, &self.rt, ctx);
                     }
                 }
                 SignalingEvent::RoomPermissionDenied(msg) => {
@@ -3923,9 +5098,18 @@ impl GoLiveLiteApp {
                     self.server_clock_offset_ms = offset_ms;
                 }
                 SignalingEvent::Signal { from, data } => {
-                    let _ = self
-                        .webrtc_tx
-                        .send(WebRtcCommand::HandleSignal { from, data });
+                    if data.channel.as_deref() == Some("remote-control") {
+                        #[cfg(feature = "mod_controle_remoto")]
+                        if self.has_modification(MOD_CONTROLE_REMOTO) {
+                            if let Some(ref mut rc) = self.remote_ctrl_mod {
+                                rc.handle_webrtc_signal(&from, data, &self.sig_tx);
+                            }
+                        }
+                    } else {
+                        let _ = self
+                            .webrtc_tx
+                            .send(WebRtcCommand::HandleSignal { from, data });
+                    }
                 }
             }
         }
@@ -3952,6 +5136,93 @@ impl eframe::App for GoLiveLiteApp {
         #[cfg(feature = "mod_amigos")]
         if self.amigos.is_some() {
             crate::ui::friends_view::tick(self, ctx);
+        }
+
+        #[cfg(feature = "mod_temas")]
+        if self.has_modification(MOD_TEMAS) {
+            if self.themes_mod.is_none()
+                && (self.room_theme_id.is_some()
+                    || self.config.worn_theme_id.is_some()
+                    || self.logged_account.as_ref().is_some_and(|a| a.room_theme_id.is_some()))
+            {
+                self.themes_mod = Some(Box::new(crate::ui::themes_view::ThemesState::new()));
+            }
+            crate::ui::themes_view::tick_and_sync(self, ctx);
+        }
+
+        #[cfg(feature = "mod_gravacao")]
+        if self.has_modification(MOD_GRAVACAO) {
+            let in_room = self.current_room.is_some();
+            let clips_on = self.config.clips_buffer_enabled;
+            let protected = self.room_capture_protected;
+            let is_mgr = self.is_room_manager();
+            let allowed_rec = is_mgr || self.room_permissions.recording;
+            let allowed_clips = is_mgr || self.room_permissions.clips;
+            let preferred_clip_tile = if in_room && clips_on && !protected && allowed_clips {
+                self.hyperfocus_tile_id
+                    .clone()
+                    .or_else(|| self.focused_tile_id.clone())
+                    .or_else(|| self.fullscreen_tile_id.clone())
+                    .or_else(|| {
+                        self.active_screen_slots
+                            .first()
+                            .map(|w| format!("self:{}", w.slot))
+                    })
+                    .or_else(|| {
+                        self.peers
+                            .iter()
+                            .find(|p| {
+                                p.screen.unwrap_or(p.sharing)
+                                    && !p.is_obs()
+                                    && !p.is_silent_moderator()
+                            })
+                            .map(|p| format!("screen:{}", p.id))
+                    })
+                    .or_else(|| {
+                        if self.camera_active {
+                            Some("self:camera".to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        self.peers
+                            .iter()
+                            .find(|p| {
+                                p.camera.unwrap_or(false)
+                                    && !p.is_obs()
+                                    && !p.is_silent_moderator()
+                            })
+                            .map(|p| format!("camera:{}", p.id))
+                    })
+            } else {
+                None
+            };
+            if in_room && clips_on && !protected && allowed_clips && self.recording_mod.is_none() {
+                self.recording_mod = Some(Box::new(crate::media::recorder::RecordingModState::new()));
+            }
+            if let Some(mut rec) = self.recording_mod.take() {
+                rec.clip_tile_id = preferred_clip_tile;
+                rec.sync_taps(
+                    &self.mixer,
+                    &self.mic,
+                    in_room,
+                    clips_on,
+                    protected,
+                    allowed_clips,
+                );
+                let notices = rec.tick(clips_on, protected, allowed_rec);
+                if rec.is_recording() && !self.window_hidden {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+                let drop_idle = !rec.open && !in_room && !rec.is_recording() && rec.saved.is_empty();
+                for n in notices {
+                    self.send_ws_json(n);
+                }
+                if !drop_idle {
+                    self.recording_mod = Some(rec);
+                }
+            }
         }
 
         // Desenvolvimento: `GOLIVE_LITE_AUTOJOIN=<sala>` entra na sala ao abrir (para prints e
@@ -4033,14 +5304,72 @@ impl eframe::App for GoLiveLiteApp {
         }
 
         render_optional_update_banner(self, ctx);
-        if self.current_room.is_some() {
+        let pro_open = self.pro_page.as_ref().is_some_and(|p| p.open);
+        if pro_open {
+            crate::ui::pro_view::render_pro_page(self, ctx);
+        } else if self.current_room.is_some() && !self.room_docked {
             render_room_view(self, ctx);
         } else {
             render_home_view(self, ctx);
         }
+        #[cfg(feature = "mod_paginas_golive")]
+        if !pro_open && self.current_room.is_some() && self.room_docked && self.has_modification(MOD_PAGINAS_GOLIVE) {
+            crate::ui::call_dock::render_call_dock(self, ctx);
+        } else if self.room_docked && !pro_open {
+            self.room_docked = false;
+        }
+        #[cfg(feature = "mod_temas")]
+        {
+            crate::ui::themes_view::render_themes_modal(self, ctx);
+            crate::ui::themes_view::render_theme_hub(self, ctx);
+        }
+        #[cfg(feature = "mod_loja")]
+        crate::ui::store_view::render_store_modal(self, ctx);
+        #[cfg(feature = "mod_paginas_golive")]
+        crate::ui::pages_view::render_pages_modal(self, ctx);
+        #[cfg(feature = "mod_mensagens")]
+        {
+            crate::ui::dm_view::render_dm_modal(self, ctx);
+            crate::ui::dm_view::render_call_overlay(self, ctx);
+        }
+        #[cfg(feature = "mod_grupos")]
+        crate::ui::groups_view::render_groups_overlay(self, ctx);
+        #[cfg(feature = "mod_gravacao")]
+        crate::ui::recording_modal::render_recording_modal(self, ctx);
+        #[cfg(feature = "mod_midia_sala")]
+        crate::ui::room_media_view::render_room_media_modal(self, ctx);
+        #[cfg(feature = "mod_controle_remoto")]
+        crate::ui::remote_ctrl_view::render_remote_ctrl_modal_and_overlay(self, ctx);
+        #[cfg(feature = "mod_chat_avancado")]
+        {
+            if let Some(ref mut ca) = self.chat_adv {
+                ca.drain_events(ctx);
+                ca.trigger_gif_search_if_due(ctx);
+            }
+            crate::ui::chat_adv_view::render_view_once_and_lightbox_modals(self, ctx);
+        }
+        #[cfg(feature = "mod_chat_avancado")]
+        let view_once_open = self
+            .chat_adv
+            .as_ref()
+            .is_some_and(|ca| ca.vo_viewer.is_some());
+        #[cfg(not(feature = "mod_chat_avancado"))]
+        let view_once_open = false;
+        crate::win_tray::set_window_capture_protection(
+            (self.current_room.is_some() && self.room_capture_protected) || view_once_open,
+        );
+
         render_mandatory_update_overlay(self, ctx);
         crate::ui::external_link::render(ctx);
+        // Tema da sala/vestido: troca a paleta de tudo que foi desenhado (`applyRoomTheme`).
+        #[cfg(feature = "mod_temas")]
+        if self.has_modification(MOD_TEMAS) {
+            if let Some(remap) = crate::ui::themes_view::active_remap(self) {
+                remap.apply(ctx);
+            }
+        }
         self.sync_video_render_policies();
+        let waiting_recv_video = self.tick_recv_stream_watchdogs();
 
         // Economia maxima de CPU: em repouso ou escondido na bandeja nao dispara repaint continuo.
         #[cfg(feature = "mod_ferramentas")]
@@ -4050,12 +5379,21 @@ impl eframe::App for GoLiveLiteApp {
                 .room_tools
                 .as_ref()
                 .is_some_and(|rt| rt.has_active_wheel_spin() || rt.has_active_reactions());
+        // Tracos com prazo (ao vivo parado, otimista sem resposta, borracha): limpos aqui.
+        #[cfg(feature = "mod_ferramentas")]
+        let strokes_pending = self.room_tools.as_mut().is_some_and(|rt| rt.tick_strokes());
+        #[cfg(not(feature = "mod_ferramentas"))]
+        let strokes_pending = false;
         #[cfg(not(feature = "mod_ferramentas"))]
         let tools_anim = false;
+        if strokes_pending && !self.window_hidden {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if tools_anim {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if !self.window_hidden
-            && (self.mic.state.enabled.load(Ordering::Relaxed)
+            && (waiting_recv_video
+                || self.mic.state.enabled.load(Ordering::Relaxed)
                 || self.stats_copied_until_ms > now_epoch_ms()
                 || self.room_link_copied_until_ms > now_epoch_ms())
         {
@@ -4208,14 +5546,25 @@ fn spawn_meta_feed_poller(
     ws_url: String,
     tx: mpsc::UnboundedSender<MetaFeedEvent>,
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
+    mod_mgr_tx: mpsc::UnboundedSender<ModMgrEvent>,
     wake_rx: std::sync::mpsc::Receiver<MetaPollCmd>,
     current_partner_id: Arc<std::sync::Mutex<Option<String>>>,
     account_token: Arc<std::sync::Mutex<Option<String>>>,
     guest_token: Arc<std::sync::Mutex<Option<String>>>,
+    want_mods: Arc<AtomicBool>,
+    installed_mods: Arc<std::sync::Mutex<Vec<String>>>,
     ctx: egui::Context,
 ) {
     let http_base = crate::net::protocol::signaling_http_base(&ws_url);
-    let update_url = crate::net::updater::update_manifest_url();
+    // Fontes de atualizacao em ordem: a API do Go Live (GitHub + decisoes do admin) e, se ela
+    // falhar, o GitHub direto. `GOLIVE_LITE_UPDATE_URL` troca as duas por uma so.
+    let update_sources: Vec<String> = match crate::net::updater::update_url_override() {
+        Some(url) => vec![url],
+        None => crate::net::updater::api_manifest_url(&http_base)
+            .into_iter()
+            .chain(Some(crate::net::updater::update_manifest_url()).filter(|u| !u.is_empty()))
+            .collect(),
+    };
     std::thread::Builder::new()
         .name("golive-meta-feed".into())
         .spawn(move || {
@@ -4228,7 +5577,8 @@ fn spawn_meta_feed_poller(
             let mut next_partner = startup;
             let mut next_points = startup + Duration::from_secs(3);
             let mut next_update = startup + Duration::from_secs(5);
-            let mut update_etag: Option<String> = None;
+            // Um ETag por fonte (a API e o GitHub respondem com ETags diferentes).
+            let mut update_etags: Vec<Option<String>> = vec![None; update_sources.len()];
 
             loop {
                 let now = std::time::Instant::now();
@@ -4283,12 +5633,20 @@ fn spawn_meta_feed_poller(
                 let mut force_update_manual = false;
                 let due_periodic_update = now >= next_update;
                 if due_periodic_update {
+                    let mods_list = installed_mods
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     run_update_check(
                         &agent,
-                        &update_url,
-                        &mut update_etag,
+                        &http_base,
+                        &update_sources,
+                        &mut update_etags,
                         false,
+                        want_mods.load(Ordering::Relaxed),
+                        &mods_list,
                         &update_tx,
+                        &mod_mgr_tx,
                     );
                     next_update = now + Duration::from_secs(6 * 3600);
                     updated = true;
@@ -4322,12 +5680,20 @@ fn spawn_meta_feed_poller(
                 }
 
                 if force_update_manual {
+                    let mods_list = installed_mods
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     run_update_check(
                         &agent,
-                        &update_url,
-                        &mut update_etag,
+                        &http_base,
+                        &update_sources,
+                        &mut update_etags,
                         true,
+                        want_mods.load(Ordering::Relaxed),
+                        &mods_list,
                         &update_tx,
+                        &mod_mgr_tx,
                     );
                     next_update = std::time::Instant::now() + Duration::from_secs(6 * 3600);
                     ctx.request_repaint();
@@ -4339,31 +5705,85 @@ fn spawn_meta_feed_poller(
 
 fn run_update_check(
     agent: &ureq::Agent,
-    update_url: &str,
-    etag: &mut Option<String>,
+    http_base: &str,
+    sources: &[String],
+    etags: &mut [Option<String>],
     manual: bool,
+    want_mods: bool,
+    installed_mods: &[String],
     update_tx: &mpsc::UnboundedSender<UpdateEvent>,
+    mod_mgr_tx: &mpsc::UnboundedSender<ModMgrEvent>,
 ) {
-    let req_etag = if manual { None } else { etag.as_deref() };
-    match crate::net::updater::fetch_update_manifest(agent, update_url, req_etag) {
-        Ok(Some((manifest, new_etag))) => {
-            if new_etag.is_some() {
-                *etag = new_etag;
+    // A primeira fonte que responder decide; uma falha passa para a proxima.
+    let mut last_err = String::from("sem fonte de atualizacao");
+    let mut check_done = false;
+    for (url, etag) in sources.iter().zip(etags.iter_mut()) {
+        let req_etag = if manual { None } else { etag.as_deref() };
+        match crate::net::updater::fetch_update_manifest(agent, url, req_etag) {
+            Ok(Some((manifest, new_etag))) => {
+                if new_etag.is_some() {
+                    *etag = new_etag;
+                }
+                let available = crate::net::updater::evaluate_update_for_mods(
+                    &manifest,
+                    crate::net::updater::APP_VERSION,
+                    want_mods,
+                );
+                let _ = update_tx.send(UpdateEvent::CheckFinished { available, manual });
+                check_done = true;
+                break;
             }
-            let available =
-                crate::net::updater::evaluate_update(&manifest, crate::net::updater::APP_VERSION);
-            let _ = update_tx.send(UpdateEvent::CheckFinished { available, manual });
+            Ok(None) => {
+                // 304: nada mudou desde a ultima resposta desta fonte.
+                if manual {
+                    let _ = update_tx.send(UpdateEvent::CheckFinished {
+                        available: None,
+                        manual: true,
+                    });
+                }
+                check_done = true;
+                break;
+            }
+            Err(err) => last_err = err,
         }
-        Ok(None) => {
-            if manual {
-                let _ = update_tx.send(UpdateEvent::CheckFinished {
-                    available: None,
-                    manual: true,
-                });
+    }
+    if !check_done {
+        let _ = update_tx.send(UpdateEvent::CheckFailed {
+            error: last_err,
+            manual,
+        });
+    }
+    if check_done && !installed_mods.is_empty() {
+        if let Ok(updated_names) =
+            crate::net::updater::sync_installed_modifications_updates(http_base, installed_mods)
+        {
+            if !updated_names.is_empty() {
+                let _ = mod_mgr_tx.send(ModMgrEvent::ModsAutoUpdated(updated_names));
             }
         }
-        Err(err) => {
-            let _ = update_tx.send(UpdateEvent::CheckFailed { error: err, manual });
-        }
+    }
+}
+
+#[cfg(test)]
+mod signup_tests {
+    use super::{is_valid_signup_email, is_valid_username, username_from_display_name};
+
+    #[test]
+    fn username_follows_display_name_like_the_site() {
+        assert_eq!(username_from_display_name("João Silva"), "joao_silva");
+        assert_eq!(username_from_display_name("  Ana!! "), "ana");
+        assert_eq!(username_from_display_name("Zé"), "");
+        assert_eq!(username_from_display_name("Um nome muito muito comprido"), "um_nome_muito_muito");
+        assert!(is_valid_username("maria_123"));
+        assert!(!is_valid_username("ma"));
+        assert!(!is_valid_username("maria-1"));
+    }
+
+    #[test]
+    fn email_shape_only() {
+        assert!(is_valid_signup_email("voce+tag@exemplo.com.br"));
+        assert!(!is_valid_signup_email("voce@exemplo"));
+        assert!(!is_valid_signup_email("voce exemplo@x.com"));
+        assert!(!is_valid_signup_email("@x.com"));
     }
 }

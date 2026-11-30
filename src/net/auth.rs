@@ -25,6 +25,10 @@ pub struct AccountInfo {
     #[serde(default)]
     pub equipped_profile_color: Option<String>,
     #[serde(default)]
+    pub equipped_avatar_decoration: Option<String>,
+    #[serde(default)]
+    pub room_theme_id: Option<String>,
+    #[serde(default)]
     pub profile_theme: Option<serde_json::Value>,
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -41,9 +45,55 @@ pub struct AccountInfo {
     #[serde(default)]
     pub profile_links: Vec<crate::net::protocol::ProfileLink>,
     #[serde(default)]
+    pub pronouns: Option<String>,
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub profile_song: Option<serde_json::Value>,
+    #[serde(default)]
+    pub profile_group_id: Option<String>,
+    #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
     pub bot: bool,
+}
+
+#[cfg(feature = "mod_perfil")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileBadgeInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+#[cfg(feature = "mod_perfil")]
+#[derive(Debug, Clone)]
+pub struct ProfileGroupSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+    pub member_count: u64,
+    pub member: bool,
+}
+
+#[cfg(feature = "mod_perfil")]
+#[derive(Debug, Clone)]
+pub struct ProfileComment {
+    pub id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub author_username: String,
+    pub author_avatar: Option<String>,
+    pub text: String,
+    pub created_at: u64,
+    pub likes: usize,
+    pub liked_by_me: bool,
 }
 
 #[cfg(feature = "mod_perfil")]
@@ -52,6 +102,8 @@ pub struct UserProfileData {
     pub account: AccountInfo,
     pub live_room: Option<(String, u64)>,
     pub group_count: Option<u64>,
+    pub profile_group: Option<ProfileGroupSummary>,
+    pub comments: Vec<ProfileComment>,
 }
 
 #[cfg(feature = "mod_perfil")]
@@ -71,6 +123,10 @@ struct UserProfileResponse {
     live: Option<UserProfileLiveRaw>,
     #[serde(default)]
     group_count: Option<u64>,
+    #[serde(default)]
+    profile_group: Option<serde_json::Value>,
+    #[serde(default)]
+    comments: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +173,7 @@ pub fn build_http_agent(timeout: Duration) -> Result<ureq::Agent, String> {
         .map_err(|e| format!("Falha ao inicializar TLS nativo: {}", e))?;
     Ok(ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
+        .user_agent(&crate::config::desktop_user_agent())
         .timeout(timeout)
         .build())
 }
@@ -157,6 +214,86 @@ pub fn login_account(
     Ok((data.token, data.account))
 }
 
+/// Cria a conta (mesmo `POST /auth/register` do `CreateAccountForm` do site). Sem token do
+/// Turnstile, como o login: a API so cobra o captcha quando `TURNSTILE_ENFORCE` esta ligado.
+pub fn register_account(
+    ws_url: &str,
+    username: &str,
+    display_name: &str,
+    password: &str,
+    email: &str,
+) -> Result<(String, AccountInfo), String> {
+    let base = signaling_http_base(ws_url);
+    let url = format!("{}/auth/register", base);
+    let agent = build_http_agent(Duration::from_secs(12))?;
+    let resp = agent
+        .post(&url)
+        .set("Accept-Language", "pt-BR")
+        .send_json(ureq::json!({
+            "username": username.trim(),
+            "displayName": display_name.trim(),
+            "password": password,
+            "email": email.trim().to_lowercase(),
+            "turnstileToken": null
+        }))
+        .map_err(|e| match e {
+            ureq::Error::Status(_, r) => r
+                .into_json::<serde_json::Value>()
+                .ok()
+                .and_then(|v| v.get("error").and_then(|s| s.as_str()).map(register_error_pt))
+                .unwrap_or_else(|| "Falha ao criar conta.".to_string()),
+            ureq::Error::Transport(t) => format!("Erro de rede: {}", t),
+        })?;
+    let data: AuthResponse = resp
+        .into_json()
+        .map_err(|e| format!("Resposta invalida: {}", e))?;
+    Ok((data.token, data.account))
+}
+
+/// As mensagens da API vem em ingles; as conhecidas viram o texto do site em pt.
+fn register_error_pt(raw: &str) -> String {
+    let l = raw.to_ascii_lowercase();
+    let pt = if l.contains("invalid username") {
+        "Usuário deve ter 3 a 20 letras, números ou _."
+    } else if l.contains("display name") {
+        "Escolha um nome de exibição."
+    } else if l.contains("password must") {
+        "Senha deve ter ao menos 6 caracteres."
+    } else if l.contains("email is already") {
+        "Esse e-mail já está em uso."
+    } else if l.contains("valid email") {
+        "Informe um e-mail válido."
+    } else if l.contains("username") && (l.contains("taken") || l.contains("in use") || l.contains("exists")) {
+        "Esse usuário já está em uso."
+    } else if l.contains("security check") {
+        "Não foi possível concluir a verificação de segurança. Tente de novo em instantes."
+    } else {
+        return raw.to_string();
+    };
+    pt.to_string()
+}
+
+/// `GET /auth/username-available`: `Some((valido, livre))`, ou `None` se nao deu para saber.
+pub fn check_username_available(ws_url: &str, username: &str) -> Option<(bool, bool)> {
+    #[derive(Deserialize)]
+    struct Check {
+        #[serde(default)]
+        valid: bool,
+        #[serde(default)]
+        available: bool,
+    }
+    let base = signaling_http_base(ws_url);
+    let agent = build_http_agent(Duration::from_secs(6)).ok()?;
+    let c: Check = agent
+        .get(&format!("{}/auth/username-available", base))
+        .query("username", username.trim())
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    Some((c.valid, c.available))
+}
+
 pub fn fetch_me(ws_url: &str, token: &str) -> Result<AccountInfo, String> {
     let base = signaling_http_base(ws_url);
     let url = format!("{}/auth/me", base);
@@ -174,13 +311,69 @@ pub fn fetch_me(ws_url: &str, token: &str) -> Result<AccountInfo, String> {
 }
 
 #[cfg(feature = "mod_perfil")]
+fn parse_comment_value(v: &serde_json::Value) -> Option<ProfileComment> {
+    let id = v.get("id").and_then(|x| x.as_str())?.to_string();
+    let author = v.get("author");
+    let author_id = v
+        .get("authorId")
+        .or_else(|| author.and_then(|a| a.get("id")))
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let author_name = author
+        .and_then(|a| a.get("displayName").or_else(|| a.get("username")))
+        .or_else(|| v.get("authorName"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("Usuário")
+        .to_string();
+    let author_username = author
+        .and_then(|a| a.get("username"))
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let author_avatar = author
+        .and_then(|a| a.get("avatarUrl"))
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
+    let text = v
+        .get("text")
+        .or_else(|| v.get("content"))
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let created_at = v
+        .get("createdAt")
+        .or_else(|| v.get("ts"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let likes = v
+        .get("reactions")
+        .and_then(|r| r.as_array())
+        .and_then(|arr| arr.iter().find_map(|item| item.get("users").and_then(|u| u.as_array()).map(|u| u.len())))
+        .or_else(|| v.get("likes").and_then(|x| x.as_u64()).map(|n| n as usize))
+        .unwrap_or(0);
+    let liked_by_me = v.get("likedByMe").and_then(|x| x.as_bool()).unwrap_or(false);
+    Some(ProfileComment {
+        id,
+        author_id,
+        author_name,
+        author_username,
+        author_avatar,
+        text,
+        created_at,
+        likes,
+        liked_by_me,
+    })
+}
+
+#[cfg(feature = "mod_perfil")]
 pub fn fetch_user_profile(
     ws_url: &str,
     user_id: &str,
     token: Option<&str>,
 ) -> Result<UserProfileData, String> {
     let base = signaling_http_base(ws_url);
-    let url = format!("{}/users/{}", base, encode_query_component(user_id.trim()));
+    let url = format!("{}/users/{}?with=comments", base, encode_query_component(user_id.trim()));
     let agent = build_http_agent(Duration::from_secs(8))?;
     let mut req = agent.get(&url);
     if let Some(tok) = token {
@@ -194,11 +387,137 @@ pub fn fetch_user_profile(
     let parsed: UserProfileResponse = resp
         .into_json()
         .map_err(|e| format!("Resposta de perfil invalida: {}", e))?;
+    let profile_group = parsed.profile_group.and_then(|g| {
+        let id = g.get("id").and_then(|x| x.as_str())?.to_string();
+        Some(ProfileGroupSummary {
+            id,
+            name: g.get("name").and_then(|x| x.as_str()).unwrap_or("Grupo").to_string(),
+            description: g.get("description").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            icon_url: g.get("iconUrl").and_then(|x| x.as_str()).map(str::to_string),
+            member_count: g.get("memberCount").and_then(|x| x.as_u64()).unwrap_or(0),
+            member: g.get("member").and_then(|x| x.as_bool()).unwrap_or(false),
+        })
+    });
+    let comments = parsed.comments.iter().filter_map(parse_comment_value).collect();
     Ok(UserProfileData {
         account: parsed.account,
         live_room: parsed.live.map(|l| (l.room, l.people_count)),
         group_count: parsed.group_count,
+        profile_group,
+        comments,
     })
+}
+
+#[cfg(feature = "mod_perfil")]
+fn profile_json_req(
+    method: &str,
+    ws_url: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let url = format!("{}{}", signaling_http_base(ws_url), path);
+    let agent = build_http_agent(Duration::from_secs(8))?;
+    let mut req = match method {
+        "POST" => agent.post(&url),
+        "PATCH" => agent.request("PATCH", &url),
+        "PUT" => agent.put(&url),
+        "DELETE" => agent.delete(&url),
+        _ => agent.get(&url),
+    };
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let resp = match body {
+        Some(b) => req.send_json(b.clone()),
+        None => req.call(),
+    };
+    match resp {
+        Ok(r) => r.into_json::<serde_json::Value>().or_else(|_| Ok(serde_json::json!({}))),
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+                    return Err(e.to_string());
+                }
+            }
+            Err(format!("HTTP {code}"))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn fetch_badges_catalog(ws_url: &str, token: Option<&str>) -> Result<Vec<ProfileBadgeInfo>, String> {
+    let v = profile_json_req("GET", ws_url, "/badges", token, None)?;
+    let arr = v.get("badges").cloned().unwrap_or(v);
+    serde_json::from_value::<Vec<ProfileBadgeInfo>>(arr).map_err(|e| format!("Badges: {e}"))
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn post_profile_comment(ws_url: &str, user_id: &str, text: &str, token: &str) -> Result<(), String> {
+    let path = format!("/users/{}/comments", encode_query_component(user_id));
+    profile_json_req("POST", ws_url, &path, Some(token), Some(&serde_json::json!({ "text": text.trim() }))).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn delete_profile_comment(ws_url: &str, user_id: &str, comment_id: &str, token: &str) -> Result<(), String> {
+    let path = format!("/users/{}/comments/{}", encode_query_component(user_id), encode_query_component(comment_id));
+    profile_json_req("DELETE", ws_url, &path, Some(token), None).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn toggle_profile_comment_reaction(ws_url: &str, user_id: &str, comment_id: &str, on: bool, token: &str) -> Result<(), String> {
+    let path = format!("/users/{}/comments/{}/reactions", encode_query_component(user_id), encode_query_component(comment_id));
+    profile_json_req("POST", ws_url, &path, Some(token), Some(&serde_json::json!({ "emoji": "❤️", "on": on }))).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn block_profile_commenter(ws_url: &str, blocker_user_id: &str, token: &str) -> Result<(), String> {
+    let path = format!("/account/profile-comments/blocks/{}", encode_query_component(blocker_user_id));
+    profile_json_req("POST", ws_url, &path, Some(token), Some(&serde_json::json!({}))).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn get_profile_comment_privacy(ws_url: &str, token: &str) -> Result<String, String> {
+    let v = profile_json_req("GET", ws_url, "/account/profile-comments", Some(token), None)?;
+    Ok(v.get("allowFrom").or_else(|| v.get("privacy")).and_then(|x| x.as_str()).unwrap_or("everyone").to_string())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn set_profile_comment_privacy(ws_url: &str, allow_from: &str, token: &str) -> Result<String, String> {
+    profile_json_req("PATCH", ws_url, "/account/profile-comments", Some(token), Some(&serde_json::json!({ "allowFrom": allow_from })))?;
+    Ok(allow_from.to_string())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn join_profile_group(ws_url: &str, user_id: &str, token: &str) -> Result<(), String> {
+    let path = format!("/users/{}/profile-group/join", encode_query_component(user_id));
+    profile_json_req("POST", ws_url, &path, Some(token), Some(&serde_json::json!({}))).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn patch_self_profile(
+    ws_url: &str,
+    display_name: &str,
+    bio: &str,
+    pronouns: &str,
+    avatar_shape: &str,
+    token: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "displayName": display_name.trim(),
+        "bio": bio.trim(),
+        "pronouns": pronouns.trim(),
+        "avatarShape": avatar_shape,
+    });
+    profile_json_req("PATCH", ws_url, "/account/profile", Some(token), Some(&body)).map(|_| ())
+}
+
+#[cfg(feature = "mod_perfil")]
+pub fn patch_self_username(ws_url: &str, username: &str, token: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "username": username.trim().trim_start_matches('@') });
+    profile_json_req("PATCH", ws_url, "/account/username", Some(token), Some(&body)).map(|_| ())
 }
 
 pub fn fetch_ice_servers(ws_url: &str, token: Option<&str>) -> Vec<IceServerConfig> {

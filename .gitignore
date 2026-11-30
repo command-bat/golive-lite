@@ -14,7 +14,7 @@ Thumbs.db
 agents.md
 AGENTS.md
 
-.gitignore
-
 GOLIVE_SYSTEM_ARCHITECTURE.md
-RELEASE_NOTES.md
+/MODIFICACOES_RELATORIO.md
+# Copia local do AGENTS.md (manter os dois iguais)
+/CLAUDE.md

@@ -12,13 +12,13 @@ if (-not $env:GOLIVE_LITE_GITHUB_REPO) {
 if ($env:GOLIVE_LITE_GITHUB_REPO) {
     Write-Host "==> Repositorio de atualizacoes: $env:GOLIVE_LITE_GITHUB_REPO"
 } else {
-    Write-Host "==> Sem repositorio do GitHub: este build nao vai buscar atualizacoes."
+    Write-Host "==> Repositorio de atualizacoes: command-bat/golive-lite (padrao)"
 }
 # --offline so na maquina local (o cache ja tem tudo); no Actions baixa as dependencias.
 $offline = @(); if (-not $env:CI) { $offline = @("--offline") }
 
 Write-Host "==> Encerrando instancias em execucao..."
-Stop-Process -Name golive-lite,golive-lite-setup,unins000 -Force -ErrorAction SilentlyContinue
+Stop-Process -Name golive-lite,golive-lite-setup,Go-Live-Lite-Setup,unins000 -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 Write-Host "==> 1/4 Compilando golive-lite CORE Ultra-Leve (--no-default-features)..."
@@ -54,6 +54,11 @@ Copy-Item -Path (Resolve-Path "target\release\golive-lite-setup.exe").Path -Dest
 
 Write-Host "==> 4/4 Compilando instalador nativo modular golive-lite-setup..."
 $env:GOLIVE_LITE_CORE_EXE = $coreExe
+# Setup unico (Go-Live-Lite-Setup.exe, sem versao no nome) com core E mods embutidos.
+# Na instalacao ele pergunta a versao mais nova (API do Go Live, reserva no GitHub) e so
+# baixa se a release for MAIS NOVA que a embutida. Sem os mods embutidos, quem marcava
+# modificacoes recebia o golive-lite-mods.exe da ultima release (mais velho que o setup)
+# e as modificacoes paravam de funcionar.
 $env:GOLIVE_LITE_MODS_EXE = $modsExe
 $env:GOLIVE_LITE_UNINS_EXE = $uninsExe
 cargo build --release @offline -p golive-lite-setup
@@ -71,14 +76,21 @@ if (-not (Test-Path $distDir)) {
     New-Item -ItemType Directory -Path $distDir | Out-Null
 }
 
-$legacySetup = Join-Path $distDir "GoLiveLite-Setup.exe"
-if (Test-Path $legacySetup) {
-    Remove-Item -Path $legacySetup -Force -ErrorAction SilentlyContinue
-}
+# Nomes antigos (com versao) saem: agora existe um setup so.
+Get-ChildItem -LiteralPath $distDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq "GoLiveLite-Setup.exe" -or $_.Name -like "Go-Live-Lite-Setup-*.exe" } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 $setupSrc = Join-Path (Get-Location) "target\release\golive-lite-setup.exe"
-$setupDst = Join-Path $distDir "Go-Live-Lite-Setup-$appVersion.exe"
+$setupDst = Join-Path $distDir "Go-Live-Lite-Setup.exe"
+$setupOld = Join-Path $distDir "Go-Live-Lite-Setup.old.exe"
+Remove-Item $setupOld -Force -ErrorAction SilentlyContinue
+if (Test-Path $setupDst) {
+    try { Remove-Item $setupDst -Force -ErrorAction Stop } catch { Move-Item $setupDst $setupOld -Force -ErrorAction SilentlyContinue }
+}
 Copy-Item -Path $setupSrc -Destination $setupDst -Force
+Remove-Item $setupOld -Force -ErrorAction SilentlyContinue
+Copy-Item -Path (Join-Path (Get-Location) "modifications.json") -Destination (Join-Path $distDir "modifications.json") -Force
 
 $coreMb = [math]::Round((Get-Item $coreExe).Length / 1MB, 2)
 $modsMb = [math]::Round((Get-Item $modsExe).Length / 1MB, 2)
@@ -93,8 +105,8 @@ Write-Host "  Instalador:        $setupDst ($setupMb MB)"
 
 # Pasta pronta para a release do GitHub: os arquivos que o app e o setup procuram por nome.
 $releaseDir = Join-Path $distDir "release"
-if (Test-Path $releaseDir) { Remove-Item -Recurse -Force $releaseDir }
-New-Item -ItemType Directory -Path $releaseDir | Out-Null
+New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+Get-ChildItem -LiteralPath $releaseDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item $coreExe (Join-Path $releaseDir "golive-lite-core.exe")
 Copy-Item $modsExe (Join-Path $releaseDir "golive-lite-mods.exe")
 Copy-Item $setupDst (Join-Path $releaseDir "Go-Live-Lite-Setup.exe")

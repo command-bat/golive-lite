@@ -20,6 +20,8 @@ pub struct ParticipantRowInput<'a> {
     pub flags: &'a [String],
     pub name_color: Option<&'a str>,
     pub avatar_tex: Option<TextureId>,
+    pub is_square_avatar: bool,
+    pub avatar_deco_tex: Option<TextureId>,
     pub is_owner: bool,
     pub is_admin: bool,
     pub is_app: bool,
@@ -74,10 +76,12 @@ pub fn render_participant_row(
                     out.open_menu_pos = Some(pos2(av_rect.right() + 12.0, av_rect.top()));
                 }
                 if let Some(tex_id) = input.avatar_tex {
-                    icons::paint_circular_avatar(
+                    icons::paint_avatar_shaped_and_decorated(
                         ui.painter(),
                         av_rect,
                         tex_id,
+                        input.is_square_avatar,
+                        input.avatar_deco_tex,
                         Stroke::new(1.0_f32, BORDER_SUBTLE),
                     );
                 } else {
@@ -109,30 +113,50 @@ pub fn render_participant_row(
                 ui.painter().circle_filled(dot_c, 3.6, BG_MAIN);
                 ui.painter().circle_filled(dot_c, 2.5, EMERALD_BRIGHT);
 
-                // 2. Nome (cor equipada da loja ou verde falando) + Selo + Coroa + Icone App + (voce)
-                let name_color = if input.speaking {
-                    Color32::from_rgb(52, 211, 153) // text-emerald-400 falando
+                // 2. Nome (cor/gradiente/glow da loja ou verde falando) + Selo + Coroa + Icone App + (voce)
+                let fallback_name_col = if input.speaking {
+                    Color32::from_rgb(52, 211, 153)
                 } else if input.muted {
                     TEXT_MUTED
                 } else if let Some([r, g, b]) = resolve_name_color_rgb(input.name_color) {
                     Color32::from_rgb(r, g, b)
+                } else if input.is_self {
+                    Color32::from_rgb(243, 244, 246)
                 } else {
-                    if input.is_self { Color32::from_rgb(243, 244, 246) } else { Color32::from_rgb(210, 212, 218) }
+                    Color32::from_rgb(210, 212, 218)
                 };
 
-                let name_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(input.display_name)
-                            .size(14.0)
-                            .color(name_color),
+                let name_resp = if !input.speaking && !input.muted && input.name_color.is_some() {
+                    let (job, _) = icons::styled_name_layout_job(
+                        input.display_name,
+                        egui::FontId::proportional(14.0),
+                        input.name_color,
+                        fallback_name_col,
+                    );
+                    ui.add(
+                        egui::Label::new(job)
+                            .truncate()
+                            .sense(if input.has_menu_actions {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            }),
                     )
-                    .truncate()
-                    .sense(if input.has_menu_actions {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    }),
-                );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(input.display_name)
+                                .size(14.0)
+                                .color(fallback_name_col),
+                        )
+                        .truncate()
+                        .sense(if input.has_menu_actions {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        }),
+                    )
+                };
                 if input.has_menu_actions {
                     let nresp = name_resp.on_hover_cursor(CursorIcon::PointingHand);
                     if nresp.clicked() || nresp.secondary_clicked() {

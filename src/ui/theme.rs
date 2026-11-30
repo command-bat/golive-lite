@@ -103,7 +103,9 @@ pub fn apply_golive_theme(ctx: &egui::Context) {
     visuals.widgets.active.rounding = Rounding::same(8.0);
 
     visuals.selection.bg_fill = Color32::from_rgba_premultiplied(5, 150, 105, 85);
-    visuals.selection.stroke = Stroke::new(1.0_f32, EMERALD_HOVER);
+    // Texto do item selecionado (ComboBox, selectable_label): quase branco sobre o verde.
+    // Verde sobre verde (EMERALD_HOVER) ficava ilegivel, p.ex. na categoria da sala.
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(236, 253, 245));
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -131,4 +133,70 @@ pub fn centered_movable_window<'a>(
         .constrain_to(sr)
         .collapsible(false)
         .resizable(false)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum SocialStyle {
+    Outline,
+    Muted,
+    Light,
+    Primary,
+    Call,
+    Danger,
+}
+
+/// Botao compacto de acao social (usado no Perfil e em Amigos).
+pub fn social_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: (&'static str, &'static [&'static str]),
+    style: SocialStyle,
+    disabled: bool,
+) -> bool {
+    let font = egui::FontId::new(14.0, egui::FontFamily::Name(SEMIBOLD.into()));
+    let text_w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(12.0 + 16.0 + 6.0 + text_w + 12.0, 32.0),
+        if disabled { egui::Sense::hover() } else { egui::Sense::click() },
+    );
+    let hov = resp.hovered() && !disabled;
+    let emerald_border = Color32::from_rgba_unmultiplied(16, 185, 129, 102);
+    let (fill, border, fg) = match style {
+        SocialStyle::Outline => (if hov { BG_ELEVATED } else { Color32::TRANSPARENT }, Some(BORDER_STRONG), Color32::from_rgb(212, 212, 216)),
+        SocialStyle::Muted => (if hov { BG_ELEVATED } else { Color32::TRANSPARENT }, Some(BORDER_STRONG), Color32::from_rgb(161, 161, 170)),
+        SocialStyle::Light => (if hov { Color32::from_rgb(228, 228, 231) } else { Color32::from_rgb(250, 250, 250) }, None, Color32::from_rgb(9, 9, 11)),
+        SocialStyle::Primary => (if hov { Color32::from_rgb(4, 120, 87) } else { EMERALD }, None, Color32::WHITE),
+        SocialStyle::Call => (
+            if hov { Color32::from_rgba_unmultiplied(2, 44, 34, 102) } else { Color32::TRANSPARENT },
+            Some(emerald_border),
+            Color32::from_rgb(52, 211, 153),
+        ),
+        SocialStyle::Danger => (
+            if hov { Color32::from_rgba_unmultiplied(69, 10, 10, 102) } else { Color32::TRANSPARENT },
+            None,
+            Color32::from_rgb(248, 113, 113),
+        ),
+    };
+    let a = if disabled { 0.5 } else { 1.0 };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(8.0), fill.gamma_multiply(a));
+    if let Some(b) = border {
+        p.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, b.gamma_multiply(a)));
+    }
+    crate::ui::svg_icon::paint(
+        p,
+        icon.0,
+        icon.1,
+        egui::pos2(rect.left() + 12.0 + 8.0, rect.center().y),
+        16.0,
+        fg.gamma_multiply(a),
+    );
+    p.text(
+        egui::pos2(rect.left() + 12.0 + 16.0 + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg.gamma_multiply(a),
+    );
+    !disabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }

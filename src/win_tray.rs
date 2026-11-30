@@ -188,6 +188,14 @@ extern "system" {
     ) -> i32;
     fn DestroyMenu(h_menu: isize) -> i32;
     fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn SetWindowDisplayAffinity(hwnd: isize, dw_affinity: u32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -355,6 +363,55 @@ pub fn hide_main_window_win32() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+    }
+}
+
+/// Liga ou desliga a protecao anti-captura (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`)
+/// nas janelas visiveis do processo atual. Sem efeito se o estado nao mudou.
+pub fn set_window_capture_protection(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    static CAPTURE_PROTECTED_ACTIVE: AtomicBool = AtomicBool::new(false);
+    if CAPTURE_PROTECTED_ACTIVE.swap(enabled, Ordering::AcqRel) == enabled {
+        return;
+    }
+
+    struct EnumCtx {
+        target_pid: u32,
+        affinity: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
+        const WDA_MONITOR: u32 = 0x0000_0001;
+        const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+        let ctx = &*(l_param as *const EnumCtx);
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
+            let mut cls_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let cls = if len > 0 {
+                String::from_utf16_lossy(&cls_buf[..len as usize])
+            } else {
+                String::new()
+            };
+            if cls != TRAY_WND_CLASS {
+                let ok = SetWindowDisplayAffinity(hwnd, ctx.affinity);
+                if ok == 0 && ctx.affinity == WDA_EXCLUDEFROMCAPTURE {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+                }
+            }
+        }
+        1
+    }
+
+    const WDA_NONE: u32 = 0x0000_0000;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    let ctx = EnumCtx {
+        target_pid: std::process::id(),
+        affinity: if enabled { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+    };
+    unsafe {
+        let _ = EnumWindows(enum_proc, (&ctx as *const EnumCtx) as isize);
     }
 }
 

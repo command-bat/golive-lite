@@ -1,6 +1,6 @@
 [package]
 name = "golive-lite"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Go Live - Lite (Go Live Lite - Desktop) - Cliente nativo ultra-leve em Rust"
 
@@ -9,11 +9,34 @@ name = "golive-lite"
 path = "src/main.rs"
 
 [features]
-default = ["mod_ferramentas", "mod_permissoes_chamada", "mod_perfil", "mod_amigos"]
+default = [
+    "mod_ferramentas",
+    "mod_permissoes_chamada",
+    "mod_perfil",
+    "mod_amigos",
+    "mod_mensagens",
+    "mod_grupos",
+    "mod_temas",
+    "mod_loja",
+    "mod_paginas_golive",
+    "mod_gravacao",
+    "mod_midia_sala",
+    "mod_controle_remoto",
+    "mod_chat_avancado",
+]
 mod_ferramentas = []
 mod_permissoes_chamada = []
 mod_perfil = []
 mod_amigos = []
+mod_mensagens = []
+mod_grupos = []
+mod_temas = []
+mod_loja = []
+mod_paginas_golive = []
+mod_gravacao = []
+mod_midia_sala = []
+mod_controle_remoto = []
+mod_chat_avancado = []
 
 [dependencies]
 # GUI Nativa Imediata Ultra-Leve (OpenGL/WGL nativo via glow, sem WebView/Chromium)

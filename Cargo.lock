@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "golive-lite"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "cpal",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "golive-lite-setup"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "flate2",
  "serde_json",
