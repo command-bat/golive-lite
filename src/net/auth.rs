@@ -733,3 +733,235 @@ mod tests {
         );
     }
 }
+
+// --- Login social (Google, Discord, Apple), igual ao `OAuthButtons` do site -------------------
+//
+// O vai-e-volta com o provedor e todo da API (`server/oauthRoutes.ts`); o Lite so abre
+// `/auth/oauth/<provedor>/start` no navegador do sistema e espera o resultado voltar por
+// `golive-lite://oauth#...` (ver `win_tray.rs`). O `returnTo` leva um caminho-marcador com um
+// nonce, que a pagina `/oauth/callback` do site reconhece; so um nonce que o app esta esperando
+// e aceito, porque qualquer programa pode chamar o protocolo.
+
+/// Caminho-marcador do Lite no `returnTo` (o do app Electron e `/desktop/oauth/`).
+pub const LITE_OAUTH_RETURN_PREFIX: &str = "/desktop/oauth-lite/";
+/// Site onde fica a pagina `/oauth/callback` (precisa estar em `WEB_ORIGINS` da API).
+const WEB_ORIGIN: &str = "https://golive.nemtudo.me";
+
+/// Provedores que a API oferece (`GET /auth/oauth/providers`) e se a Apple esta liberada no
+/// admin do site (feature `apple-login`, que no site decide se o botao aparece).
+pub fn fetch_oauth_providers(ws_url: &str) -> (Vec<(String, String)>, bool) {
+    let base = signaling_http_base(ws_url);
+    let Ok(agent) = build_http_agent(Duration::from_secs(8)) else {
+        return (Vec::new(), false);
+    };
+    let providers = agent
+        .get(&format!("{base}/auth/oauth/providers"))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+        .and_then(|v| v.get("providers").and_then(|p| p.as_array()).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let id = p.get("id")?.as_str()?.to_string();
+            let label = p.get("label").and_then(|l| l.as_str()).unwrap_or(&id).to_string();
+            matches!(id.as_str(), "discord" | "google" | "apple").then_some((id, label))
+        })
+        .collect();
+    // Sem o motor de experimentos do site: a Apple aparece quando a feature esta ligada para
+    // todo mundo (100%, convidados inclusos, sem flag exigida); rollout parcial fica escondido.
+    let apple_on = agent
+        .get(&format!("{base}/features"))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<serde_json::Value>().ok())
+        .and_then(|v| {
+            let list = v.get("features").cloned().unwrap_or(v);
+            list.as_array()?
+                .iter()
+                .find(|f| f.get("key").and_then(|k| k.as_str()) == Some("apple-login"))
+                .cloned()
+        })
+        .is_some_and(|f| {
+            let empty = |k: &str| f.get(k).and_then(|x| x.as_array()).map_or(true, |a| a.is_empty());
+            f.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false)
+                && f.get("rolloutBp").and_then(|x| x.as_u64()).unwrap_or(0) >= 10_000
+                && f.get("includeGuests").and_then(|x| x.as_bool()).unwrap_or(false)
+                && empty("requiredFlags")
+                && empty("platforms")
+        });
+    (providers, apple_on)
+}
+
+/// Nonce de 48 hex para amarrar o retorno ao pedido (`RandomState` usa a semente aleatoria do SO).
+pub fn new_oauth_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(48);
+    for i in 0..3u64 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+/// `GET /auth/oauth/<provedor>/start?returnTo=<site>/desktop/oauth-lite/<nonce>`.
+pub fn oauth_start_url(ws_url: &str, provider: &str, nonce: &str) -> String {
+    let base = signaling_http_base(ws_url);
+    let return_to = format!("{WEB_ORIGIN}{LITE_OAUTH_RETURN_PREFIX}{nonce}");
+    format!(
+        "{base}/auth/oauth/{provider}/start?returnTo={}",
+        crate::net::http_client::url_encode_component(&return_to)
+    )
+}
+
+/// Resultado do retorno `golive-lite://oauth#...` (mesmo formato do `parseOAuthFragment` do site).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OAuthOutcome {
+    Token(String),
+    Ticket {
+        ticket: String,
+        provider: String,
+        username: String,
+        display_name: String,
+    },
+    Error(String),
+}
+
+fn valid_nonce(n: &str) -> bool {
+    (8..=128).contains(&n.len()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Le o fragmento e devolve `(nonce, resultado)`; `None` se nao for um retorno do Lite.
+pub fn parse_oauth_deep_link(url: &str) -> Option<(String, OAuthOutcome)> {
+    if !url.to_ascii_lowercase().starts_with("golive-lite://oauth") {
+        return None;
+    }
+    let frag = url.split_once('#')?.1;
+    let mut map = std::collections::HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
+        map.insert(k.into_owned(), v.into_owned());
+    }
+    let next = map.get("next").cloned().unwrap_or_default();
+    let nonce = next.strip_prefix(LITE_OAUTH_RETURN_PREFIX)?.trim_end_matches('/').to_string();
+    if !valid_nonce(&nonce) {
+        return None;
+    }
+    let outcome = if let Some(err) = map.get("error") {
+        OAuthOutcome::Error(err.clone())
+    } else if let Some(tok) = map.get("token").filter(|t| !t.is_empty()) {
+        OAuthOutcome::Token(tok.clone())
+    } else if let (Some(ticket), Some(provider)) = (map.get("ticket"), map.get("provider")) {
+        if !matches!(provider.as_str(), "discord" | "google" | "apple") {
+            return None;
+        }
+        OAuthOutcome::Ticket {
+            ticket: ticket.clone(),
+            provider: provider.clone(),
+            username: map.get("suggestedUsername").cloned().unwrap_or_default(),
+            display_name: map.get("suggestedDisplayName").cloned().unwrap_or_default(),
+        }
+    } else {
+        OAuthOutcome::Error("unknown".into())
+    };
+    Some((nonce, outcome))
+}
+
+/// Mensagem de cada codigo de erro (`oauthErrorMessage` do site).
+pub fn oauth_error_message(code: &str) -> &'static str {
+    match code {
+        "cancelled" => "Login cancelado.",
+        "state_mismatch" => "A sessão de login expirou ou os cookies estão bloqueados. Tente novamente.",
+        "provider_failed" => "Não foi possível falar com o provedor. Tente de novo em instantes.",
+        "identity_taken" => "Essa conta já está vinculada a outro usuário do Go Live.",
+        "account_gone" => "Sua conta não foi encontrada. Entre novamente.",
+        _ => "Falha no login. Tente novamente.",
+    }
+}
+
+fn post_auth(ws_url: &str, path: &str, body: serde_json::Value, fallback: &str) -> Result<(String, AccountInfo), String> {
+    let base = signaling_http_base(ws_url);
+    let agent = build_http_agent(Duration::from_secs(12))?;
+    let resp = agent
+        .post(&format!("{base}{path}"))
+        .set("Accept-Language", "pt-BR")
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(_, r) => r
+                .into_json::<serde_json::Value>()
+                .ok()
+                .and_then(|v| v.get("error").and_then(|s| s.as_str()).map(str::to_string))
+                .unwrap_or_else(|| fallback.to_string()),
+            ureq::Error::Transport(t) => format!("Erro de rede: {t}"),
+        })?;
+    let data: AuthResponse = resp.into_json().map_err(|e| format!("Resposta invalida: {e}"))?;
+    Ok((data.token, data.account))
+}
+
+/// Primeiro login com o provedor: cria a conta (`POST /auth/oauth/complete`).
+pub fn oauth_complete_signup(ws_url: &str, ticket: &str, username: &str, display_name: &str) -> Result<(String, AccountInfo), String> {
+    post_auth(
+        ws_url,
+        "/auth/oauth/complete",
+        serde_json::json!({ "ticket": ticket, "username": username, "displayName": display_name, "turnstileToken": null }),
+        "Falha ao criar conta.",
+    )
+}
+
+/// Ja tem conta: liga o provedor a ela com a senha (`POST /auth/oauth/link-existing`).
+pub fn oauth_link_existing(ws_url: &str, ticket: &str, username: &str, password: &str) -> Result<(String, AccountInfo), String> {
+    post_auth(
+        ws_url,
+        "/auth/oauth/link-existing",
+        serde_json::json!({ "ticket": ticket, "username": username, "password": password, "turnstileToken": null }),
+        "Usuário ou senha inválidos.",
+    )
+}
+
+#[cfg(test)]
+mod oauth_tests {
+    use super::*;
+
+    #[test]
+    fn parses_token_ticket_and_error_returns() {
+        let n = "abcdef0123456789";
+        let tok = format!("golive-lite://oauth#token=xyz&next=%2Fdesktop%2Foauth-lite%2F{n}");
+        assert_eq!(parse_oauth_deep_link(&tok), Some((n.to_string(), OAuthOutcome::Token("xyz".into()))));
+        let tk = format!(
+            "golive-lite://oauth#ticket=T1&provider=google&suggestedUsername=ana&suggestedDisplayName=Ana%20B&next=/desktop/oauth-lite/{n}"
+        );
+        assert_eq!(
+            parse_oauth_deep_link(&tk),
+            Some((
+                n.to_string(),
+                OAuthOutcome::Ticket {
+                    ticket: "T1".into(),
+                    provider: "google".into(),
+                    username: "ana".into(),
+                    display_name: "Ana B".into()
+                }
+            ))
+        );
+        let er = format!("golive-lite://oauth/#error=identity_taken&next=/desktop/oauth-lite/{n}");
+        assert_eq!(parse_oauth_deep_link(&er), Some((n.to_string(), OAuthOutcome::Error("identity_taken".into()))));
+        // Retorno do app Electron, sem nonce ou de outro protocolo: ignorado.
+        assert_eq!(parse_oauth_deep_link(&format!("golive-lite://oauth#token=x&next=/desktop/oauth/{n}")), None);
+        assert_eq!(parse_oauth_deep_link("golive-lite://oauth#token=x"), None);
+        assert_eq!(parse_oauth_deep_link(&format!("golive://oauth#token=x&next=/desktop/oauth-lite/{n}")), None);
+    }
+
+    #[test]
+    fn start_url_carries_marker_path() {
+        let u = oauth_start_url("wss://apigolive.nemtudo.me/ws", "discord", "n0nce1234");
+        assert!(u.starts_with("https://apigolive.nemtudo.me/auth/oauth/discord/start?returnTo="));
+        assert!(u.contains("%2Fdesktop%2Foauth-lite%2Fn0nce1234"));
+        assert_eq!(new_oauth_nonce().len(), 48);
+    }
+}

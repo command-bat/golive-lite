@@ -8,6 +8,7 @@ pub mod chat_markdown;
 pub mod chat_panel;
 pub mod external_link;
 pub mod file_pick;
+pub mod gift_view;
 #[cfg(feature = "mod_amigos")]
 pub mod friends_view;
 #[cfg(feature = "mod_grupos")]
@@ -19,6 +20,7 @@ pub mod home_site;
 pub mod icon_raster;
 pub mod icons;
 pub mod native_emoji;
+pub mod oauth_login;
 #[cfg(feature = "mod_paginas_golive")]
 pub mod pages_view;
 #[cfg(feature = "mod_permissoes_chamada")]
@@ -35,6 +37,9 @@ pub mod recording_modal;
 pub mod remote_ctrl_view;
 #[cfg(feature = "mod_midia_sala")]
 pub mod room_media_view;
+pub mod room_more_menu;
+#[cfg(feature = "mod_midia_sala")]
+pub mod room_media_add;
 #[cfg(feature = "mod_ferramentas")]
 pub mod room_tools_modal;
 pub mod room_view;

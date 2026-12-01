@@ -265,40 +265,21 @@ fn render_account_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
-                ui.horizontal(|ui| {
-                    let field_w = ((ui.available_width() - 78.0) * 0.5).max(80.0);
-                    ui.add_sized(
-                        Vec2::new(field_w, 26.0),
-                        egui::TextEdit::singleline(&mut app.login_username).hint_text("Usuario"),
-                    );
-                    ui.add_sized(
-                        Vec2::new(field_w, 26.0),
-                        egui::TextEdit::singleline(&mut app.login_password)
-                            .password(true)
-                            .hint_text("Senha"),
-                    );
-                    let can_login = !app.login_in_flight
-                        && !app.login_username.trim().is_empty()
-                        && !app.login_password.is_empty();
-                    if ui
-                        .add_enabled(
-                            can_login,
-                            egui::Button::new(RichText::new("Entrar").size(12.0).color(Color32::WHITE))
-                                .fill(BLUE)
-                                .rounding(Rounding::same(7.0))
-                                .min_size(Vec2::new(66.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        app.start_account_login();
-                    }
-                });
-                if let Some(ref lerr) = app.login_error {
-                    ui.label(
-                        RichText::new(lerr)
-                            .size(11.0)
-                            .color(Color32::from_rgb(252, 165, 165)),
-                    );
+                // O mesmo modal de conta do site (`AccountModal`): senha ou Google/Discord/Apple.
+                let w = ui.available_width();
+                if crate::ui::theme::centered_button(
+                    ui,
+                    Vec2::new(w, 34.0),
+                    "Criar conta ou entrar",
+                    13.0,
+                    Color32::from_rgb(250, 250, 250),
+                    Color32::from_rgb(9, 9, 11),
+                    Stroke::NONE,
+                    8.0,
+                    true,
+                ) {
+                    app.show_user_settings_modal = false;
+                    app.show_login_box = true;
                 }
             });
     }

@@ -159,7 +159,7 @@ pub struct MediaTileEntry {
     pub tool_kind: Option<String>,
 }
 
-enum AuthTaskResult {
+pub(crate) enum AuthTaskResult {
     LoginOk(String, AccountInfo),
     LoginErr(String),
     RegisterErr(String),
@@ -170,6 +170,10 @@ enum AuthTaskResult {
     },
     MeOk(AccountInfo),
     MeErr,
+    /// Login social: provedores da API e se a Apple esta liberada no admin.
+    OAuthProviders(Vec<(String, String)>, bool),
+    /// Login social: erro no passo "Quase la" (criar conta / entrar na existente).
+    OAuthStepErr(String),
 }
 
 enum MetaPollCmd {
@@ -445,6 +449,8 @@ pub struct GoLiveLiteApp {
     pub room_input: String,
     pub home_error: Option<String>,
     pub show_login_box: bool,
+    /// Login social (Google, Discord, Apple): so existe com o modal de conta aberto ou esperando o navegador.
+    pub oauth: Option<Box<crate::ui::oauth_login::OAuthState>>,
     pub login_username: String,
     pub login_password: String,
     pub login_error: Option<String>,
@@ -453,7 +459,7 @@ pub struct GoLiveLiteApp {
     pub signup: Option<Box<SignupForm>>,
     pub logged_account: Option<AccountInfo>,
     auth_rx: mpsc::UnboundedReceiver<AuthTaskResult>,
-    auth_tx: mpsc::UnboundedSender<AuthTaskResult>,
+    pub(crate) auth_tx: mpsc::UnboundedSender<AuthTaskResult>,
 
     // Sinalizacao & Sala
     sig_tx: mpsc::UnboundedSender<SignalingCommand>,
@@ -624,6 +630,7 @@ pub struct GoLiveLiteApp {
     #[cfg(feature = "mod_temas")]
     pub themes_mod: Option<Box<crate::ui::themes_view::ThemesState>>,
     pub pro_page: Option<Box<crate::ui::pro_view::ProPageState>>,
+    pub gift: Option<Box<crate::ui::gift_view::GiftState>>,
     #[cfg(feature = "mod_loja")]
     pub store_mod: Option<Box<crate::ui::store_view::StoreState>>,
     #[cfg(feature = "mod_paginas_golive")]
@@ -642,6 +649,8 @@ pub struct GoLiveLiteApp {
     pub recording_mod: Option<Box<crate::media::recorder::RecordingModState>>,
     #[cfg(feature = "mod_midia_sala")]
     pub room_media_mod: Option<Box<crate::ui::room_media_view::RoomMediaModState>>,
+    #[cfg(feature = "mod_midia_sala")]
+    pub room_media_add: Option<Box<crate::ui::room_media_add::AddMediaState>>,
     #[cfg(feature = "mod_controle_remoto")]
     pub remote_ctrl_mod: Option<Box<crate::ui::remote_ctrl_view::RemoteCtrlModState>>,
     #[cfg(feature = "mod_chat_avancado")]
@@ -657,6 +666,7 @@ pub struct GoLiveLiteApp {
     pub show_user_settings_modal: bool,
     pub user_settings_tab: UserSettingsTab,
     pub show_app_system_modal: bool,
+    pub show_room_more_menu: bool,
     pub app_system_tab: AppSystemTab,
     pub show_alerts_popover: bool,
     pub copied_feedback_until_ms: u64,
@@ -840,6 +850,7 @@ impl GoLiveLiteApp {
             room_input,
             home_error: None,
             show_login_box: false,
+            oauth: None,
             login_username: String::new(),
             login_password: String::new(),
             login_error: None,
@@ -1002,6 +1013,7 @@ impl GoLiveLiteApp {
             #[cfg(feature = "mod_temas")]
             themes_mod: None,
             pro_page: None,
+            gift: None,
             #[cfg(feature = "mod_loja")]
             store_mod: None,
             #[cfg(feature = "mod_paginas_golive")]
@@ -1017,6 +1029,8 @@ impl GoLiveLiteApp {
             recording_mod: None,
             #[cfg(feature = "mod_midia_sala")]
             room_media_mod: None,
+            #[cfg(feature = "mod_midia_sala")]
+            room_media_add: None,
             #[cfg(feature = "mod_controle_remoto")]
             remote_ctrl_mod: None,
             #[cfg(feature = "mod_chat_avancado")]
@@ -1032,6 +1046,7 @@ impl GoLiveLiteApp {
             show_user_settings_modal: false,
             user_settings_tab: UserSettingsTab::Account,
             show_app_system_modal: false,
+            show_room_more_menu: false,
             app_system_tab: AppSystemTab::System,
             show_alerts_popover: false,
             copied_feedback_until_ms: 0,
@@ -1485,6 +1500,7 @@ impl GoLiveLiteApp {
 
     pub fn leave_room(&mut self) {
         self.room_docked = false;
+        self.show_room_more_menu = false;
         self.call_dock_label = None;
         self.close_stats_overlay();
         self.stop_all_screen_shares();
@@ -2861,6 +2877,7 @@ impl GoLiveLiteApp {
         #[cfg(feature = "mod_midia_sala")]
         if !self.has_modification(MOD_MIDIA_SALA) {
             self.room_media_mod = None;
+            self.room_media_add = None;
         }
         #[cfg(feature = "mod_controle_remoto")]
         if !self.has_modification(MOD_CONTROLE_REMOTO) {
@@ -4359,6 +4376,11 @@ impl GoLiveLiteApp {
                     self.login_in_flight = false;
                     self.login_error = None;
                     self.login_password.clear();
+                    // Login social concluido: some o estado (botoes, passo "Quase la").
+                    if self.oauth.take().is_some() {
+                        self.show_login_box = false;
+                        self.signup = None;
+                    }
                     // Conta criada (ou login): o formulario e o modal fecham.
                     if self.signup.take().is_some() {
                         self.show_login_box = false;
@@ -4391,7 +4413,25 @@ impl GoLiveLiteApp {
                 }
                 AuthTaskResult::LoginErr(e) => {
                     self.login_in_flight = false;
-                    self.login_error = Some(e);
+                    // Token do login social que nao virou conta: o erro vai para os botoes.
+                    if let Some(o) = self.oauth.as_mut().filter(|o| o.finishing) {
+                        o.finishing = false;
+                        o.error = Some(e);
+                    } else {
+                        self.login_error = Some(e);
+                    }
+                }
+                AuthTaskResult::OAuthProviders(list, apple_on) => {
+                    if let Some(o) = self.oauth.as_mut() {
+                        o.providers = Some(list);
+                        o.apple_on = apple_on;
+                    }
+                }
+                AuthTaskResult::OAuthStepErr(e) => {
+                    if let Some(t) = self.oauth.as_mut().and_then(|o| o.ticket.as_mut()) {
+                        t.in_flight = false;
+                        t.error = Some(e);
+                    }
                 }
                 AuthTaskResult::RegisterErr(e) => {
                     if let Some(f) = self.signup.as_mut() {
@@ -5318,6 +5358,14 @@ impl eframe::App for GoLiveLiteApp {
         } else if self.room_docked && !pro_open {
             self.room_docked = false;
         }
+        // Retorno do login social pelo protocolo `golive-lite://` (repassado pela bandeja).
+        crate::ui::oauth_login::tick(self);
+        if let Some(code) = crate::ui::external_link::take_gift_code() {
+            self.open_gift_claim(Some(&code), ctx);
+        }
+        if self.gift.is_some() {
+            crate::ui::gift_view::render_gift_dialogs(self, ctx);
+        }
         #[cfg(feature = "mod_temas")]
         {
             crate::ui::themes_view::render_themes_modal(self, ctx);
@@ -5338,6 +5386,10 @@ impl eframe::App for GoLiveLiteApp {
         crate::ui::recording_modal::render_recording_modal(self, ctx);
         #[cfg(feature = "mod_midia_sala")]
         crate::ui::room_media_view::render_room_media_modal(self, ctx);
+        #[cfg(feature = "mod_midia_sala")]
+        if self.room_media_add.is_some() {
+            crate::ui::room_media_add::render_add_media_popup(self, ctx);
+        }
         #[cfg(feature = "mod_controle_remoto")]
         crate::ui::remote_ctrl_view::render_remote_ctrl_modal_and_overlay(self, ctx);
         #[cfg(feature = "mod_chat_avancado")]

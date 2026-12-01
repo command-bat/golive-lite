@@ -6,7 +6,7 @@ use egui::{
 };
 use tokio::sync::mpsc;
 
-use crate::app::{GoLiveLiteApp, UserSettingsTab};
+use crate::app::GoLiveLiteApp;
 use crate::media::image_decode::decode_image_to_rgba;
 use crate::net::http_client::decode_base64;
 use crate::net::pro::{
@@ -243,6 +243,7 @@ pub fn render_pro_page(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     let mut pix_req: Option<(String, String)> = None;
     let mut pix_check_id: Option<String> = None;
     let mut card_req: Option<(String, String)> = None;
+    let mut gift_req: u8 = 0;
 
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(PAGE_BG).inner_margin(egui::Margin::ZERO))
@@ -393,6 +394,26 @@ pub fn render_pro_page(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                 &mut card_req,
                                 &mut open_login,
                             );
+                            // `pro.proPanel.giftSomeoneAPlan` (so com conta) + resgatar um codigo recebido.
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 18.0;
+                                for (lbl, which) in [("Presentear alguém com um plano", 1u8), ("Resgatar presente", 2u8)] {
+                                    if which == 1 && !logged_in {
+                                        continue;
+                                    }
+                                    let (r, resp) = ui.allocate_exact_size(vec2(22.0 + ui.fonts(|f| f.layout_no_wrap(lbl.to_string(), egui::FontId::proportional(14.0), TEXT_SECONDARY).size().x), 22.0), Sense::click());
+                                    let hov = resp.hovered();
+                                    crate::ui::svg_icon::paint(ui.painter(), "md_card_giftcard", crate::ui::svg_icon::MD_CARD_GIFTCARD, egui::pos2(r.left() + 8.0, r.center().y), 16.0, EMERALD_BRIGHT);
+                                    let g = ui.painter().text(egui::pos2(r.left() + 22.0, r.center().y), egui::Align2::LEFT_CENTER, lbl, egui::FontId::proportional(14.0), TEXT_SECONDARY);
+                                    if hov {
+                                        ui.painter().hline(g.x_range(), g.bottom() + 1.0, Stroke::new(1.0_f32, TEXT_SECONDARY));
+                                    }
+                                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        gift_req = which;
+                                    }
+                                }
+                            });
                             ui.add_space(18.0);
 
                             // 4) "Em todos os planos" + Tabela comparativa (`ProEveryPlan` + `ProCardsTable`)
@@ -409,15 +430,15 @@ pub fn render_pro_page(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         app.pro_page = None;
         return;
     }
+    match gift_req {
+        1 => app.open_gift_plan(ctx),
+        2 => app.open_gift_claim(None, ctx),
+        _ => {}
+    }
 
     if open_login {
         app.pro_page = None;
-        if app.current_room.is_none() {
-            app.show_login_box = true;
-        } else {
-            app.user_settings_tab = UserSettingsTab::Account;
-            app.show_user_settings_modal = true;
-        }
+        app.show_login_box = true;
         return;
     }
 

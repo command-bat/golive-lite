@@ -20,8 +20,8 @@ use crate::net::chat_adv::{
 };
 use crate::net::protocol::ChatReplyTo;
 use crate::ui::theme::{
-    BG_ELEVATED, BG_SURFACE, BG_TILE, BORDER_SUBTLE, EMERALD, EMERALD_BRIGHT, GOLD,
-    RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_ELEVATED, BG_SURFACE, BG_TILE, BORDER_SUBTLE, EMERALD, EMERALD_BRIGHT,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub const UNICODE_EMOJI_GROUPS: &[(&str, &[(&str, &str)])] = &[
@@ -59,6 +59,7 @@ pub struct PendingFileEntry {
     pub watermark: bool,
 }
 
+#[allow(dead_code)]
 pub struct ActiveViewOnceViewer {
     pub id: String,
     pub title: String,
@@ -730,122 +731,234 @@ impl ChatAdvState {
     }
 }
 
+/// `ViewerWatermark` do site: "@usuario · dd/mm hh:mm" repetido em tijolos de 320x160 (duas
+/// linhas por bloco, girado -24°, branco 17% com contorno escuro) cobrindo a midia inteira, e
+/// trocando de posicao a cada 20 s para nao dar para recortar sempre do mesmo lugar.
+fn paint_viewer_watermark(p: &egui::Painter, rect: egui::Rect, label: &str) {
+    const TW: f32 = 320.0;
+    const TH: f32 = 160.0;
+    const ANGLE: f32 = -24.0 * std::f32::consts::PI / 180.0;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + chrono_local_offset_secs();
+    let (day, month, hh, mm) = civil_from_secs(secs);
+    let stamp = format!("{day:02}/{month:02} {hh:02}:{mm:02}");
+    let text = if label.is_empty() { stamp } else { format!("{label} · {stamp}") };
+    let shift = [(0.0, 0.0), (-90.0, 40.0), (70.0, -50.0), (-40.0, -30.0)][((secs / 20).rem_euclid(4)) as usize];
+
+    let font = egui::FontId::proportional(15.0);
+    let fill = Color32::from_rgba_unmultiplied(255, 255, 255, 43);
+    let edge = Color32::from_rgba_unmultiplied(0, 0, 0, 46);
+    let galley = p.layout_no_wrap(text.clone(), font.clone(), fill);
+    let shadow = p.layout_no_wrap(text, font, edge);
+    // Um tile a mais em volta: o texto girado passa das bordas do bloco.
+    let x0 = rect.left() + shift.0 - TW;
+    let y0 = rect.top() + shift.1 - TH;
+    let cols = ((rect.width() + 2.0 * TW) / TW).ceil() as i32 + 1;
+    let rows = ((rect.height() + 2.0 * TH) / TH).ceil() as i32 + 1;
+    for row in 0..rows {
+        for col in 0..cols {
+            let tile = egui::pos2(x0 + col as f32 * TW, y0 + row as f32 * TH);
+            let center = tile + egui::vec2(TW / 2.0, TH / 2.0);
+            for (dx, dy) in [(10.0, TH * 0.35), (TW / 2.0, TH * 0.85)] {
+                // Texto ancorado na linha de base (como o `<text y=...>` do SVG), girado em torno do centro do bloco.
+                let base = tile + egui::vec2(dx, dy - 12.0);
+                let rel = base - center;
+                let (s, c) = ANGLE.sin_cos();
+                let pos = center + egui::vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
+                for (g, off) in [(&shadow, 0.7), (&galley, 0.0)] {
+                    let mut shape = egui::epaint::TextShape::new(pos + egui::vec2(off, off), g.clone(), fill);
+                    shape.angle = ANGLE;
+                    p.add(egui::Shape::Text(shape));
+                }
+            }
+        }
+    }
+}
+
+/// Fuso horario local em segundos (o horario da marca e o do relogio de quem ve).
+fn chrono_local_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime16([u16; 8]);
+        #[repr(C)]
+        struct TimeZoneInformation {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTime16,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTime16,
+            daylight_bias: i32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTimeZoneInformation(tz: *mut TimeZoneInformation) -> u32;
+        }
+        // SAFETY: estrutura do Windows preenchida pela propria API; so lemos os vieses.
+        unsafe {
+            let mut tz: TimeZoneInformation = std::mem::zeroed();
+            let id = GetTimeZoneInformation(&mut tz);
+            let extra = match id {
+                1 => tz.standard_bias,
+                2 => tz.daylight_bias,
+                _ => 0,
+            };
+            -((tz.bias + extra) as i64) * 60
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// (dia, mes, hora, minuto) de segundos desde 1970 (algoritmo de Howard Hinnant).
+fn civil_from_secs(secs: i64) -> (i64, i64, i64, i64) {
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (d, m, sod / 3600, (sod % 3600) / 60)
+}
+
 pub fn render_view_once_and_lightbox_modals(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     if !app.has_modification(crate::config::MOD_CHAT_AVANCADO) {
         return;
     }
+    // O site marca com o @ da conta de quem ve (`account ? @username : ""`).
+    let watermark_label = app
+        .logged_account
+        .as_ref()
+        .map(|a| format!("@{}", a.username))
+        .unwrap_or_default();
     let Some(ref mut st) = app.chat_adv else {
         return;
     };
 
     if let Some(ref mut viewer) = st.vo_viewer {
-        let mut keep_open = true;
-        crate::ui::theme::centered_movable_window(
-            &format!("Visualizacao unica • {}", viewer.title),
-            "golive_view_once_modal",
-            ctx,
-            Vec2::new(560.0, 460.0),
-        )
-        .open(&mut keep_open)
-        .resizable(true)
-        .default_size(Vec2::new(560.0, 460.0))
-        .frame(
-            egui::Frame::window(&ctx.style())
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.2_f32, GOLD))
-                .rounding(Rounding::same(14.0))
-                .inner_margin(egui::Margin::same(12.0)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Midia temporaria em RAM (expira ao fechar)")
-                        .size(11.5)
-                        .color(GOLD),
+        // `ViewOnceViewer` do site: tela cheia, fundo preto 95%, "fechar" no canto, o aviso de que
+        // fechar e definitivo, a midia centralizada (no maximo 92% x 88% da janela) e a marca
+        // d'agua com o @ de quem ve repetida por cima de toda a midia (`ViewerWatermark`).
+        let mut keep_open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("golive_view_once_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (full, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                let p = ui.painter().clone();
+                p.rect_filled(full, Rounding::ZERO, Color32::from_black_alpha(242));
+
+                // Cadeado + "Visualização única · ao fechar, não dá para abrir de novo"
+                let lock_c = egui::pos2(full.left() + 24.0, full.top() + 28.0);
+                crate::ui::svg_icon::paint(&p, "md_lock_outline", crate::ui::svg_icon::MD_LOCK_OUTLINE, lock_c, 16.0, Color32::from_white_alpha(178));
+                p.text(
+                    egui::pos2(lock_c.x + 14.0, lock_c.y),
+                    egui::Align2::LEFT_CENTER,
+                    "Visualização única · ao fechar, não dá para abrir de novo",
+                    egui::FontId::proportional(12.0),
+                    Color32::from_white_alpha(178),
                 );
-                if viewer.watermark && !viewer.watermark_label.is_empty() {
-                    ui.label(
-                        RichText::new(format!("• Marca: {}", viewer.watermark_label))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
+                // Fechar: h-10 w-10 rounded-full bg-white/10
+                let close_r = egui::Rect::from_center_size(egui::pos2(full.right() - 36.0, full.top() + 36.0), Vec2::splat(40.0));
+                let close = ui.interact(close_r, egui::Id::new("vo_close"), egui::Sense::click());
+                p.circle_filled(close_r.center(), 20.0, Color32::from_white_alpha(if close.hovered() { 51 } else { 25 }));
+                crate::ui::svg_icon::paint(&p, "md_close", crate::ui::svg_icon::MD_CLOSE, close_r.center(), 24.0, Color32::WHITE);
+                if close.on_hover_text("Fechar").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    keep_open = false;
                 }
-            });
-            ui.add_space(6.0);
-            if let Some(ref err) = viewer.error {
-                ui.label(RichText::new(err).size(12.5).color(RED));
-            } else if !viewer.anim_frames.is_empty() {
-                let total_ms: u64 = viewer.anim_frames.iter().map(|(_, d)| (*d).max(40) as u64).sum::<u64>().max(1);
-                let pos = (viewer.anim_started.elapsed().as_millis() as u64) % total_ms;
-                let mut acc = 0u64;
-                let mut chosen = &viewer.anim_frames[0].0;
-                let mut d_ms = 80u64;
-                for (tex, d) in &viewer.anim_frames {
-                    let s = (*d).max(40) as u64;
-                    if pos < acc + s {
-                        chosen = tex;
-                        d_ms = s;
-                        break;
+
+                let max = egui::vec2(full.width() * 0.92, full.height() * 0.88);
+                let fit = |tsz: Vec2| -> egui::Rect {
+                    let tsz = tsz.max(Vec2::splat(1.0));
+                    let scale = (max.x / tsz.x).min(max.y / tsz.y).min(4.0);
+                    egui::Rect::from_center_size(full.center(), tsz * scale)
+                };
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                let mut media_rect: Option<egui::Rect> = None;
+
+                if let Some(ref err) = viewer.error {
+                    let g = p.text(full.center(), egui::Align2::CENTER_CENTER, err, egui::FontId::proportional(14.0), Color32::from_white_alpha(204));
+                    let br = egui::Rect::from_center_size(egui::pos2(full.center().x, g.bottom() + 34.0), egui::vec2(96.0, 36.0));
+                    let b = ui.interact(br, egui::Id::new("vo_err_close"), egui::Sense::click());
+                    p.rect_filled(br, Rounding::same(8.0), Color32::from_white_alpha(if b.hovered() { 51 } else { 25 }));
+                    p.text(br.center(), egui::Align2::CENTER_CENTER, "Fechar", egui::FontId::proportional(14.0), Color32::WHITE);
+                    if b.clicked() {
+                        keep_open = false;
                     }
-                    acc += s;
-                }
-                if viewer.anim_frames.len() > 1 {
-                    ctx.request_repaint_after(Duration::from_millis(d_ms.min(120)));
-                }
-                let avail = ui.available_size();
-                let tsz = chosen.size_vec2().max(Vec2::splat(1.0));
-                let scale = (avail.x / tsz.x).min((avail.y - 36.0).max(80.0) / tsz.y).min(1.0);
-                let (r, _) = ui.allocate_exact_size(tsz * scale, egui::Sense::hover());
-                ui.painter().image(
-                    chosen.id(),
-                    r,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else if let Some(ref tex) = viewer.texture {
-                let avail = ui.available_size();
-                let tsz = tex.size_vec2().max(Vec2::splat(1.0));
-                let scale = (avail.x / tsz.x).min((avail.y - 36.0).max(80.0) / tsz.y).min(1.0);
-                let sz = tsz * scale;
-                let (r, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
-                ui.painter().image(
-                    tex.id(),
-                    r,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                if viewer.watermark && !viewer.watermark_label.is_empty() {
-                    ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        &viewer.watermark_label,
-                        egui::FontId::proportional(16.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 72),
-                    );
-                }
-            } else {
-                if let Some(ref note) = viewer.raw_notice {
-                    ui.label(RichText::new(note).size(12.5).color(TEXT_SECONDARY));
-                }
-                if let Some((sr, ref samples)) = viewer.audio_pcm {
-                    ui.add_space(10.0);
-                    let playing = viewer.audio_stop.as_ref().is_some_and(|f| !f.load(Ordering::Relaxed));
-                    let lbl = if playing { "⏹ Parar áudio" } else { "▶ Reproduzir áudio (em RAM)" };
-                    if ui.button(lbl).clicked() {
-                        if playing {
-                            if let Some(ref f) = viewer.audio_stop {
-                                f.store(true, Ordering::Release);
+                } else if !viewer.anim_frames.is_empty() {
+                    let total_ms: u64 = viewer.anim_frames.iter().map(|(_, d)| (*d).max(40) as u64).sum::<u64>().max(1);
+                    let pos = (viewer.anim_started.elapsed().as_millis() as u64) % total_ms;
+                    let mut acc = 0u64;
+                    let mut chosen = &viewer.anim_frames[0].0;
+                    let mut d_ms = 80u64;
+                    for (tex, d) in &viewer.anim_frames {
+                        let s = (*d).max(40) as u64;
+                        if pos < acc + s {
+                            chosen = tex;
+                            d_ms = s;
+                            break;
+                        }
+                        acc += s;
+                    }
+                    if viewer.anim_frames.len() > 1 {
+                        ctx.request_repaint_after(Duration::from_millis(d_ms.min(120)));
+                    }
+                    let r = fit(chosen.size_vec2());
+                    p.image(chosen.id(), r, uv, Color32::WHITE);
+                    media_rect = Some(r);
+                } else if let Some(ref tex) = viewer.texture {
+                    let r = fit(tex.size_vec2());
+                    p.image(tex.id(), r, uv, Color32::WHITE);
+                    media_rect = Some(r);
+                } else if viewer.audio_pcm.is_some() || viewer.raw_notice.is_some() {
+                    // Audio: cartao `h-48 w-[min(28rem,90vw)] rounded-2xl bg-zinc-900`.
+                    let r = egui::Rect::from_center_size(full.center(), egui::vec2(448.0_f32.min(full.width() * 0.9), 192.0));
+                    p.rect_filled(r, Rounding::same(16.0), BG_ELEVATED);
+                    media_rect = Some(r);
+                    if let Some(ref note) = viewer.raw_notice {
+                        p.text(egui::pos2(r.center().x, r.top() + 36.0), egui::Align2::CENTER_CENTER, note, egui::FontId::proportional(12.5), TEXT_SECONDARY);
+                    }
+                    if let Some((sr, ref samples)) = viewer.audio_pcm {
+                        let playing = viewer.audio_stop.as_ref().is_some_and(|f| !f.load(Ordering::Relaxed));
+                        let br = egui::Rect::from_center_size(r.center(), egui::vec2(220.0, 40.0));
+                        let b = ui.interact(br, egui::Id::new("vo_audio_btn"), egui::Sense::click());
+                        p.rect_filled(br, Rounding::same(20.0), Color32::from_white_alpha(if b.hovered() { 51 } else { 25 }));
+                        p.text(br.center(), egui::Align2::CENTER_CENTER, if playing { "⏹ Parar áudio" } else { "▶ Reproduzir áudio" }, egui::FontId::proportional(14.0), Color32::WHITE);
+                        if b.clicked() {
+                            if playing {
+                                if let Some(ref f) = viewer.audio_stop {
+                                    f.store(true, Ordering::Release);
+                                }
+                                viewer.audio_stop = None;
+                            } else {
+                                let stop = Arc::new(AtomicBool::new(false));
+                                spawn_vo_audio_play(sr, samples.clone(), Arc::clone(&stop));
+                                viewer.audio_stop = Some(stop);
                             }
-                            viewer.audio_stop = None;
-                        } else {
-                            let stop = Arc::new(AtomicBool::new(false));
-                            spawn_vo_audio_play(sr, samples.clone(), Arc::clone(&stop));
-                            viewer.audio_stop = Some(stop);
                         }
                     }
+                } else {
+                    // Carregando: o anel girando do site.
+                    ui.put(egui::Rect::from_center_size(full.center(), Vec2::splat(40.0)), egui::Spinner::new().size(40.0).color(Color32::WHITE));
                 }
-            }
-        });
+
+                if let (Some(r), true) = (media_rect, viewer.watermark) {
+                    paint_viewer_watermark(&p.with_clip_rect(r), r, &watermark_label);
+                    // O horario da marca muda a cada 20 s, e ela troca de lugar junto.
+                    ctx.request_repaint_after(Duration::from_secs(20));
+                }
+            });
         if !keep_open {
             st.vo_viewer = None;
             crate::win_tray::trim_process_working_set();

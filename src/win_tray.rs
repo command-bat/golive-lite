@@ -262,6 +262,12 @@ pub fn try_acquire_single_instance(start_hidden: bool) -> Option<SingleInstanceG
         if !start_hidden {
             let class_w = to_wide_z(TRAY_WND_CLASS);
             let existing = unsafe { FindWindowW(class_w.as_ptr(), null()) };
+            // Aberto pelo protocolo (retorno do login social): a URL vai para a instancia aberta.
+            if existing != 0 {
+                if let Some(url) = deep_link_arg() {
+                    forward_deep_link(existing, &url);
+                }
+            }
             if existing != 0 {
                 unsafe {
                     let _ = PostMessageW(existing, WM_APP_SHOW_MAIN, 0, 0);
@@ -681,6 +687,15 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         match msg {
+            WM_COPYDATA => {
+                if receive_deep_link(l_param) {
+                    restore_main_window_win32();
+                    let _ = st.tx.send(TrayEvent::ShowWindow);
+                    st.ctx.request_repaint();
+                    return 1;
+                }
+                return 0;
+            }
             WM_APP_SHOW_MAIN => {
                 restore_main_window_win32();
                 let _ = st.tx.send(TrayEvent::ShowWindow);
@@ -920,4 +935,123 @@ mod tests {
             r#""C:\Users\Joao\AppData\Local\Programs\Go Live Lite - Desktop\golive-lite.exe" --hidden"#
         );
     }
+}
+
+// --- Protocolo `golive-lite://` (login social pelo navegador) ---------------------------------
+//
+// O login com Google/Discord/Apple acontece no navegador do sistema (os provedores recusam
+// navegador embutido). No fim, a pagina `/oauth/callback` do site devolve o resultado em
+// `golive-lite://oauth#...`. O Windows abre um segundo `golive-lite.exe` com essa URL; ele nao
+// pega a instancia unica e repassa a URL para a janela que ja esta aberta com `WM_COPYDATA`.
+// Nao e o `golive://` do app Electron: com os dois instalados, o retorno iria para o app errado.
+
+pub const LITE_PROTOCOL: &str = "golive-lite";
+const WM_COPYDATA: u32 = 0x004A;
+/// Marca do `WM_COPYDATA` ("GLLT"), para ignorar mensagens de outros programas.
+const COPYDATA_DEEP_LINK: usize = 0x474C_4C54;
+
+#[repr(C)]
+struct CopyDataStruct {
+    dw_data: usize,
+    cb_data: u32,
+    lp_data: *const c_void,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+}
+
+static DEEP_LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// URL `golive-lite://...` recebida desde o ultimo quadro (de outra instancia ou da linha de comando).
+pub fn take_deep_link() -> Option<String> {
+    DEEP_LINK.lock().ok().and_then(|mut g| g.take())
+}
+
+/// URL `golive-lite://...` passada na linha de comando desta instancia, se houver.
+pub fn deep_link_arg() -> Option<String> {
+    let prefix = format!("{LITE_PROTOCOL}://");
+    std::env::args()
+        .skip(1)
+        .find(|a| a.to_ascii_lowercase().starts_with(&prefix))
+        .filter(|a| a.len() <= 16 * 1024)
+}
+
+/// Segunda instancia aberta pelo protocolo: entrega a URL para a janela da bandeja da primeira.
+fn forward_deep_link(existing_tray: isize, url: &str) {
+    let wide: Vec<u16> = url.encode_utf16().collect();
+    let cds = CopyDataStruct {
+        dw_data: COPYDATA_DEEP_LINK,
+        cb_data: (wide.len() * 2) as u32,
+        lp_data: wide.as_ptr() as *const c_void,
+    };
+    unsafe {
+        let _ = SendMessageW(existing_tray, WM_COPYDATA, 0, &cds as *const CopyDataStruct as isize);
+    }
+}
+
+/// `WM_COPYDATA` recebido pela janela da bandeja. `true` = era nosso.
+unsafe fn receive_deep_link(l_param: isize) -> bool {
+    let cds = &*(l_param as *const CopyDataStruct);
+    if cds.dw_data != COPYDATA_DEEP_LINK || cds.lp_data.is_null() || cds.cb_data == 0 || cds.cb_data > 32 * 1024 {
+        return false;
+    }
+    let slice = std::slice::from_raw_parts(cds.lp_data as *const u16, (cds.cb_data / 2) as usize);
+    let url = String::from_utf16_lossy(slice);
+    if !url.to_ascii_lowercase().starts_with(&format!("{LITE_PROTOCOL}://")) {
+        return false;
+    }
+    if let Ok(mut g) = DEEP_LINK.lock() {
+        *g = Some(url);
+    }
+    true
+}
+
+fn reg_set_string(hkey: isize, name: Option<&str>, value: &str) -> bool {
+    let name_w = name.map(to_wide_z);
+    let val_w = to_wide_z(value);
+    unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ref().map_or(null(), |n| n.as_ptr()),
+            0,
+            REG_SZ,
+            val_w.as_ptr() as *const u8,
+            (val_w.len() * 2) as u32,
+        ) == 0
+    }
+}
+
+fn reg_create(path: &str) -> Option<isize> {
+    let path_w = to_wide_z(path);
+    let mut hkey: isize = 0;
+    let res = unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, path_w.as_ptr(), 0, null(), 0, KEY_SET_VALUE, null(), &mut hkey, null_mut())
+    };
+    (res == 0 && hkey != 0).then_some(hkey)
+}
+
+/// Registra `golive-lite://` em `HKCU\Software\Classes` apontando para este executavel.
+/// Chamado so quando a pessoa clica num provedor (nada no inicio do app).
+pub fn ensure_protocol_registered() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let base = format!("Software\\Classes\\{LITE_PROTOCOL}");
+    let Some(root) = reg_create(&base) else {
+        return false;
+    };
+    let ok_root = reg_set_string(root, None, "URL:Go Live - Lite") && reg_set_string(root, Some("URL Protocol"), "");
+    unsafe {
+        let _ = RegCloseKey(root);
+    }
+    let Some(cmd) = reg_create(&format!("{base}\\shell\\open\\command")) else {
+        return false;
+    };
+    let ok_cmd = reg_set_string(cmd, None, &format!("\"{}\" \"%1\"", exe.display()));
+    unsafe {
+        let _ = RegCloseKey(cmd);
+    }
+    ok_root && ok_cmd
 }

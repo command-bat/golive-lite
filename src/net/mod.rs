@@ -7,6 +7,7 @@ pub mod doc_html;
 pub mod dm;
 #[cfg(feature = "mod_grupos")]
 pub mod groups;
+pub mod gift;
 pub mod http_client;
 #[cfg(feature = "mod_paginas_golive")]
 pub mod pages_api;

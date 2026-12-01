@@ -24,12 +24,46 @@ pub fn request(url: &str) {
     if !is_safe_http_url(url) {
         return;
     }
+    // Presente do Go Live (`/gift/<codigo>` ou `/redeem`): abre o "Resgatar presente" no app,
+    // como o `GoLiveEmbeds` do site, em vez de mandar para o navegador.
+    if let Some(code) = golive_gift_code(url) {
+        if let Ok(mut g) = GIFT.lock() {
+            *g = Some(code);
+        }
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+        return;
+    }
     if let Ok(mut p) = PENDING.lock() {
         *p = Some(url.to_string());
     }
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
     }
+}
+
+static GIFT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Codigo de um link de presente do Go Live ("" para `/redeem`, que pede o codigo).
+fn golive_gift_code(url: &str) -> Option<String> {
+    let host = host_of(url).to_ascii_lowercase();
+    if host != "golive.nemtudo.me" && host != "g.nemtudo.me" {
+        return None;
+    }
+    let path = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = path.split_once('/').map_or("", |(_, p)| p);
+    let path = path.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    if path.eq_ignore_ascii_case("redeem") {
+        return Some(String::new());
+    }
+    let low = path.to_ascii_lowercase();
+    low.strip_prefix("gift/").map(|_| path[5..].to_string()).filter(|c| !c.is_empty() && !c.contains('/'))
+}
+
+/// Link de presente pedido desde o ultimo quadro (o app abre o "Resgatar presente").
+pub fn take_gift_code() -> Option<String> {
+    GIFT.lock().ok().and_then(|mut g| g.take())
 }
 
 /// "golive.nemtudo.me" de "https://golive.nemtudo.me/pro?x=1".

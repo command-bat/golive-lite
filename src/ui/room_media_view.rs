@@ -110,6 +110,7 @@ pub fn render_music_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
     };
 
     let mut cmd: Option<Value> = None;
+    let mut open_queue = false;
 
     egui::Frame::none()
         .fill(BG_ELEVATED)
@@ -147,6 +148,10 @@ pub fn render_music_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
                     .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // A fila (`MusicQueuePanel` do site) e as fontes de video ativas.
+                    if ui.small_button("Fila").on_hover_text("Fila da sala").clicked() {
+                        open_queue = true;
+                    }
                     if can_transport && ui.small_button("Parar").clicked() {
                         cmd = Some(ws_music_clear());
                     }
@@ -192,6 +197,10 @@ pub fn render_music_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
 
     if let Some(v) = cmd {
         app.send_ws_json(v);
+    }
+    if open_queue {
+        let rm = app.room_media_mod.get_or_insert_with(|| Box::new(RoomMediaModState::new()));
+        rm.open = !rm.open;
     }
 }
 
@@ -239,7 +248,7 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     let mut cmds: Vec<Value> = Vec::new();
 
     centered_movable_window(
-        "Mídia da Sala (Música e Vídeo)",
+        "Música e vídeos da sala",
         "golive_room_media_modal",
         ctx,
         Vec2::new(600.0, 540.0),

@@ -310,7 +310,12 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         match action {
                             "pro" => {
-                                app.open_pro_page(ctx);
+                                // `useProOffer` do site: quem ja tem o maior plano presenteia.
+                                if matches!(pro_offer(app).1, NavIcon::Gift) {
+                                    app.open_gift_plan(ctx);
+                                } else {
+                                    app.open_pro_page(ctx);
+                                }
                             }
                             #[cfg(feature = "mod_temas")]
                             "workshop" => {

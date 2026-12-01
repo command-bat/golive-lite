@@ -200,3 +200,32 @@ pub fn social_button(
     );
     !disabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
+
+/// Botao cheio com o texto centralizado (o `egui::Button` com `min_size` alinha a esquerda).
+/// `fill == TRANSPARENT` desenha so a borda `stroke`. Desabilitado: metade da opacidade.
+#[allow(clippy::too_many_arguments)]
+pub fn centered_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    label: &str,
+    text_size: f32,
+    fill: Color32,
+    text: Color32,
+    stroke: egui::Stroke,
+    rounding: f32,
+    enabled: bool,
+) -> bool {
+    let (r, resp) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let fade = if enabled { 1.0 } else { 0.5 };
+    let hov = enabled && resp.hovered();
+    let bg = if fill == Color32::TRANSPARENT {
+        if hov { Color32::from_white_alpha(10) } else { Color32::TRANSPARENT }
+    } else if hov {
+        fill.gamma_multiply(0.88)
+    } else {
+        fill
+    };
+    ui.painter().rect(r, egui::Rounding::same(rounding), bg.gamma_multiply(fade), stroke);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(text_size), text.gamma_multiply(fade));
+    enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}

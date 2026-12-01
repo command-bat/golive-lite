@@ -2,7 +2,7 @@ use crate::ui::theme::SemiBoldExt;
 use egui::{pos2, Align, Color32, CursorIcon, Layout, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::sync::atomic::Ordering;
 
-use crate::app::{AppSystemTab, GoLiveLiteApp, MediaTileEntry, UserSettingsTab};
+use crate::app::{GoLiveLiteApp, MediaTileEntry, UserSettingsTab};
 use crate::config::{vk_name, MOD_PERFIL, MOD_PERMISSOES_CHAMADA};
 #[cfg(feature = "mod_chat_avancado")]
 use crate::config::MOD_CHAT_AVANCADO;
@@ -75,6 +75,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     render_top_warns(app, ctx);
 
     // 1. Cabecalho da sala nova (data-rr-header): bg-zinc-950, border-b white/10, px-4 py-2.
+    let mut more_menu_anchor: Option<Rect> = None;
+    let mut more_menu_just_opened = false;
     egui::TopBottomPanel::top("golive_header")
         .exact_height(48.0)
         .frame(
@@ -152,24 +154,26 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
+                    // "Mais opções" (`moreOptions` do site): rounded-lg border p-2, abre o menu da sala.
                     let menu_resp = icons::icon_button(
                         ui,
-                        Vec2::splat(30.0),
-                        if app.show_app_system_modal {
-                            Color32::from_rgb(42, 49, 60)
+                        Vec2::splat(36.0),
+                        if app.show_room_more_menu {
+                            BORDER_SUBTLE
                         } else {
-                            BG_ELEVATED
+                            Color32::TRANSPARENT
                         },
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
-                        Rounding::same(15.0),
-                        "Opcoes do app (bandeja e sobre)",
-                        |p, c, col| icons::paint_dots_vertical(p, c, 14.0, col),
+                        Stroke::new(1.0_f32, if app.show_room_more_menu { BORDER_STRONG } else { BORDER_SUBTLE }),
+                        Rounding::same(8.0),
+                        "Mais opções",
+                        |p, c, col| icons::paint_dots_vertical(p, c, 16.0, col),
                         TEXT_PRIMARY,
                     );
                     if menu_resp.clicked() {
-                        app.app_system_tab = AppSystemTab::System;
-                        app.show_app_system_modal = !app.show_app_system_modal;
+                        app.show_room_more_menu = !app.show_room_more_menu;
+                        more_menu_just_opened = app.show_room_more_menu;
                     }
+                    more_menu_anchor = Some(menu_resp.rect);
 
                     crate::ui::top_banners::alerts_bell_button(app, ui, 28.0);
 
@@ -179,220 +183,34 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                             .as_ref()
                             .and_then(|a| crate::net::protocol::verified_badge_tone(&a.flags))
                             .unwrap_or(crate::net::protocol::VerifiedTone::Blue);
+                        // `proButton` do site: quem ja tem o Pro Ultra presenteia.
+                        let gives_gift = app
+                            .logged_account
+                            .as_ref()
+                            .is_some_and(|a| a.flags.iter().any(|f| f == "PRO_ULTRA"));
                         let pro_btn = icons::icon_button(
                             ui,
                             Vec2::splat(28.0),
                             Color32::from_rgb(16, 36, 62),
                             Stroke::new(1.0_f32, Color32::from_rgb(37, 99, 235)),
                             Rounding::same(8.0),
-                            "Go Live Pro (planos e benefícios)",
-                            |p, c, _| icons::paint_verified_seal(p, c, 6.8, pro_tone),
+                            if gives_gift { "Presentear Pro" } else { "Go Live Pro (planos e benefícios)" },
+                            |p, c, _| {
+                                if gives_gift {
+                                    crate::ui::svg_icon::paint(p, "md_card_giftcard", crate::ui::svg_icon::MD_CARD_GIFTCARD, c, 16.0, Color32::from_rgb(16, 185, 129));
+                                } else {
+                                    icons::paint_verified_seal(p, c, 6.8, pro_tone)
+                                }
+                            },
                             TEXT_PRIMARY,
                         );
                         if pro_btn.clicked() {
                             let ctx_c = ui.ctx().clone();
-                            app.open_pro_page(&ctx_c);
-                        }
-                    }
-
-                    #[cfg(feature = "mod_loja")]
-                    if app.has_modification(crate::config::MOD_LOJA) {
-                        let shop_resp = icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            Color32::from_rgb(13, 46, 35),
-                            Stroke::new(1.0_f32, Color32::from_rgb(20, 83, 56)),
-                            Rounding::same(8.0),
-                            "Loja de Cosméticos & Emblemas",
-                            |p, c, col| icons::paint_shop(p, c, 14.5, col),
-                            EMERALD_BRIGHT,
-                        );
-                        if shop_resp.clicked() {
-                            let tok = app.config.account_token.clone();
-                            let ctx_c = ui.ctx().clone();
-                            let st = app
-                                .store_mod
-                                .get_or_insert_with(|| Box::new(crate::ui::store_view::StoreState::new()));
-                            st.open_with_tab(crate::ui::store_view::StoreTab::NameColor, tok, &ctx_c);
-                        }
-                    }
-
-                    #[cfg(feature = "mod_temas")]
-                    if app.has_modification(crate::config::MOD_TEMAS) {
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            BG_ELEVATED,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            Rounding::same(8.0),
-                            "Temas",
-                            |p, c, col| icons::paint_palette(p, c, 14.0, col),
-                            TEXT_PRIMARY,
-                        )
-                        .clicked()
-                        {
-                            let tok = app.config.account_token.clone();
-                            let ctx_c = ui.ctx().clone();
-                            let th = app
-                                .themes_mod
-                                .get_or_insert_with(|| Box::new(crate::ui::themes_view::ThemesState::new()));
-                            th.open_hub(tok, &ctx_c);
-                        }
-                    }
-
-                    #[cfg(feature = "mod_mensagens")]
-                    if app.has_modification(crate::config::MOD_MENSAGENS) {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("DM").size(11.0).semibold().color(TEXT_PRIMARY))
-                                    .fill(BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(8.0))
-                                    .min_size(Vec2::new(34.0, 28.0)),
-                            )
-                            .on_hover_text("Mensagens Diretas")
-                            .clicked()
-                        {
-                            let tok = app.config.account_token.clone();
-                            let ctx_c = ui.ctx().clone();
-                            let dm = app
-                                .dm_mod
-                                .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
-                            dm.open_inbox(tok, &ctx_c);
-                        }
-                    }
-
-                    #[cfg(feature = "mod_paginas_golive")]
-                    if app.has_modification(crate::config::MOD_PAGINAS_GOLIVE) {
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            BG_ELEVATED,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            Rounding::same(8.0),
-                            "Salas Publicas / Mapa / Chamados / Bots",
-                            |p, c, col| icons::paint_globe(p, c, 14.0, col),
-                            TEXT_PRIMARY,
-                        )
-                        .clicked()
-                        {
-                            let tok = app.config.account_token.clone();
-                            let ctx_c = ui.ctx().clone();
-                            let pg = app
-                                .pages_mod
-                                .get_or_insert_with(|| Box::new(crate::ui::pages_view::PagesState::new()));
-                            pg.open_with_tab(crate::ui::pages_view::PagesTab::Rooms, tok, &ctx_c);
-                        }
-                    }
-
-                    #[cfg(feature = "mod_midia_sala")]
-                    if app.has_modification(crate::config::MOD_MIDIA_SALA) {
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            BG_ELEVATED,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            Rounding::same(8.0),
-                            "Musica & Fontes de Video",
-                            |p, c, col| icons::paint_music(p, c, 14.0, col),
-                            TEXT_PRIMARY,
-                        )
-                        .clicked()
-                        {
-                            let rm = app.room_media_mod.get_or_insert_with(|| {
-                                Box::new(crate::ui::room_media_view::RoomMediaModState::new())
-                            });
-                            rm.open = !rm.open;
-                        }
-                    }
-
-                    #[cfg(feature = "mod_gravacao")]
-                    if app.has_modification(crate::config::MOD_GRAVACAO) {
-                        let rec_on = app.recording_mod.as_ref().is_some_and(|r| r.is_recording());
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            if rec_on { Color32::from_rgb(80, 20, 24) } else { BG_ELEVATED },
-                            Stroke::new(1.0_f32, if rec_on { RED } else { BORDER_SUBTLE }),
-                            Rounding::same(8.0),
-                            "Gravação e Clipes",
-                            |p, c, col| icons::paint_record_dot(p, c, 12.0, col),
-                            if rec_on { RED } else { TEXT_PRIMARY },
-                        )
-                        .clicked()
-                        {
-                            let rc = app.recording_mod.get_or_insert_with(|| {
-                                Box::new(crate::media::recorder::RecordingModState::new())
-                            });
-                            rc.open = !rc.open;
-                        }
-
-                        if app.config.clips_buffer_enabled
-                            && !app.room_capture_protected
-                            && (app.is_room_manager() || app.room_permissions.clips)
-                        {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Clipe").size(11.0).semibold().color(TEXT_PRIMARY),
-                                    )
-                                    .fill(BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(8.0))
-                                    .min_size(Vec2::new(42.0, 28.0)),
-                                )
-                                .on_hover_text("Salvar clipe instantâneo dos últimos 30s")
-                                .clicked()
-                            {
-                                let rc = app.recording_mod.get_or_insert_with(|| {
-                                    Box::new(crate::media::recorder::RecordingModState::new())
-                                });
-                                rc.save_instant_clip(true, false);
-                                rc.open = true;
+                            if gives_gift {
+                                app.open_gift_plan(&ctx_c);
+                            } else {
+                                app.open_pro_page(&ctx_c);
                             }
-                        }
-                    }
-
-                    #[cfg(feature = "mod_controle_remoto")]
-                    if app.has_modification(crate::config::MOD_CONTROLE_REMOTO) {
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            BG_ELEVATED,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            Rounding::same(8.0),
-                            "Controle Remoto & Transcricao ao Vivo",
-                            |p, c, col| icons::paint_subtitles(p, c, 14.0, col),
-                            TEXT_PRIMARY,
-                        )
-                        .clicked()
-                        {
-                            let rc = app.remote_ctrl_mod.get_or_insert_with(|| {
-                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
-                            });
-                            rc.open = !rc.open;
-                        }
-                    }
-
-                    #[cfg(feature = "mod_permissoes_chamada")]
-                    if app.has_modification(crate::config::MOD_PERMISSOES_CHAMADA) && app.is_room_manager() {
-                        if icons::icon_button(
-                            ui,
-                            Vec2::splat(28.0),
-                            BG_ELEVATED,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                            Rounding::same(8.0),
-                            "Gerenciar sala e permissoes",
-                            |p, c, col| icons::paint_gear(p, c, 14.0, col),
-                            TEXT_PRIMARY,
-                        )
-                        .clicked()
-                        {
-                            let mgr = app.manage_room_mod.get_or_insert_with(|| {
-                                Box::new(crate::app::ManageRoomModState::new())
-                            });
-                            mgr.manage_room_view = crate::ui::manage_room_modal::ManageRoomView::Menu;
-                            mgr.show_manage_room_modal = true;
                         }
                     }
 
@@ -456,7 +274,14 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     }
 
     // Popovers e Modais (centralizados e moveis dentro do app)
+    if app.show_room_more_menu {
+        if let Some(anchor) = more_menu_anchor {
+            crate::ui::room_more_menu::render_room_more_menu(app, ctx, anchor, more_menu_just_opened);
+        }
+    }
     crate::ui::top_banners::render_alerts_center(app, ctx);
+    // Modal de conta (`AccountModal`): o mesmo da Home, com Google/Discord/Apple.
+    crate::ui::home_view::render_home_login_modal(app, ctx);
     render_mic_popover(app, ctx);
     render_speaker_popover(app, ctx);
     render_share_picker_modal(app, ctx);
@@ -881,7 +706,7 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 });
 
                 ui.add_space(6.0);
-                let profile_h = 54.0;
+                let profile_h = account_card_height(app);
                 let body_h = (ui.available_height() - profile_h - 8.0).max(140.0);
 
                 ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
@@ -889,6 +714,7 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     if app.right_tab_room {
                         render_room_info_tab(app, ui, ctx);
                     } else {
+                        render_room_manage_row(app, ui);
                         let typing_names: Vec<String> = app
                             .typing_peer_ids
                             .iter()
@@ -1137,7 +963,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::same(12.0)), // lg:p-3 lg:gap-3
         )
         .show(ctx, |ui| {
-            let dock_h = 54.0; // cartao da barra: botao 40 + p-1.5 + borda
+            // Cartao da barra (botao 40 + p-1.5 + borda); mais alto quando quebra em duas linhas.
+            let dock_h: f32 = ctx.data(|d| d.get_temp(egui::Id::new("dock_card_h"))).unwrap_or(54.0);
             let stage_h = (ui.available_height() - dock_h - 8.0).max(160.0);
 
             ui.allocate_ui(Vec2::new(ui.available_width(), stage_h), |ui| {
@@ -1260,7 +1087,13 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 
             ui.add_space(8.0);
             let mut stop_screens_anchor: Option<Rect> = None;
+            let dock_top = ui.cursor().top();
             render_bottom_call_dock(app, ui, &mut stop_screens_anchor);
+            let measured = ui.min_rect().bottom() - dock_top;
+            if measured > 20.0 && (measured - dock_h).abs() > 0.5 {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("dock_card_h"), measured));
+                ctx.request_repaint();
+            }
             if let Some(anchor) = stop_screens_anchor {
                 render_stop_screens_popover(app, ctx, anchor);
             }
@@ -1840,18 +1673,21 @@ fn render_empty_stage_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egu
                             app.toggle_camera();
                         }
                     }
-                    Some(Act::VideoSource) | Some(Act::Music) => {
+                    Some(act @ (Act::VideoSource | Act::Music)) => {
                         #[cfg(feature = "mod_midia_sala")]
                         if app.has_modification(crate::config::MOD_MIDIA_SALA) {
-                            let rm = app.room_media_mod.get_or_insert_with(|| {
-                                Box::new(crate::ui::room_media_view::RoomMediaModState::new())
-                            });
-                            rm.open = true;
+                            let popup = if matches!(act, Act::Music) {
+                                crate::ui::room_media_add::AddMediaPopup::Music
+                            } else {
+                                crate::ui::room_media_add::AddMediaPopup::Video
+                            };
+                            let has_account = app.logged_account.is_some();
+                            app.room_media_add = Some(Box::new(crate::ui::room_media_add::AddMediaState::new(popup, has_account)));
                         } else {
                             crate::ui::external_link::request(&app.room_invite_url());
                         }
                         #[cfg(not(feature = "mod_midia_sala"))]
-                        crate::ui::external_link::request(&app.room_invite_url());
+                        { let _ = act; crate::ui::external_link::request(&app.room_invite_url()); }
                     }
                     #[cfg(feature = "mod_ferramentas")]
                     Some(Act::Tools) => {
@@ -1932,9 +1768,19 @@ fn paint_icon_label_centered(
     color: Color32,
     paint_icon: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
 ) {
-    let galley =
-        ui.fonts(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(size), color));
+    // Uma linha so, cortada com "…" quando o botao e mais estreito que o texto (`truncate`).
     let icon_w = 20.0;
+    let mut job = egui::text::LayoutJob::single_section(
+        label.to_string(),
+        egui::TextFormat::simple(egui::FontId::proportional(size), color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: (rect.width() - icon_w - 8.0 - 24.0).max(10.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
     let total = icon_w + 8.0 + galley.size().x;
     let left = rect.center().x - total * 0.5;
     paint_icon(ui.painter(), pos2(left + icon_w * 0.5, rect.center().y), color);
@@ -1984,7 +1830,9 @@ fn render_bottom_call_dock(
                 let prev_w: f32 = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(0.0);
                 let pad = ((ui.available_width() - prev_w) * 0.5).max(0.0);
                 {
-                ui.horizontal(|ui| {
+                // Nao coube na largura (medida numa linha so): quebra em mais linhas, como o `flex-wrap` do site.
+                let wrapped = prev_w > ui.available_width() + 0.5;
+                let mut row_body = |ui: &mut egui::Ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add_space(pad);
                     let row_start = ui.cursor().left();
@@ -2126,8 +1974,45 @@ fn render_bottom_call_dock(
 
                     dock_divider(ui);
 
+                    // 6. Fonte de video e musica (`callControls` do site: o que se traz para a
+                    // sala inteira, ao lado das Ferramentas). Desabilitados com o motivo no tooltip.
+                    #[cfg(feature = "mod_midia_sala")]
+                    if app.has_modification(crate::config::MOD_MIDIA_SALA) {
+                        let is_mgr = app.is_room_manager();
+                        let can_video = is_mgr || app.room_permissions.video_source;
+                        let can_music = is_mgr || app.room_permissions.music;
+                        let has_music = app.room_music.is_some();
+                        let has_account = app.logged_account.is_some();
+                        for (is_music, allowed) in [(false, can_video), (true, can_music)] {
+                            let tip = match (is_music, allowed, has_music) {
+                                (false, true, _) => "Adicionar fonte de vídeo",
+                                (false, false, _) => "A administração desativou as fontes de vídeo nesta sala.",
+                                (true, true, true) => "Trocar a música da sala",
+                                (true, true, false) => "Colocar música na sala",
+                                (true, false, _) => "A administração desativou a música nesta sala.",
+                            };
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(44.0, DOCK_H), if allowed { Sense::click() } else { Sense::hover() });
+                            let fill = if resp.hovered() && allowed { BORDER_STRONG } else { DOCK_NEUTRAL };
+                            ui.painter().rect_filled(r, Rounding::same(DOCK_ROUND), fill.gamma_multiply(if allowed { 1.0 } else { 0.5 }));
+                            let col = Color32::WHITE.gamma_multiply(if allowed { 1.0 } else { 0.5 });
+                            if is_music {
+                                crate::ui::svg_icon::paint(ui.painter(), "md_music_note", crate::ui::svg_icon::MD_MUSIC_NOTE, r.center(), 20.0, col);
+                            } else {
+                                crate::ui::svg_icon::paint(ui.painter(), "md_outline_ondemand_video", crate::ui::svg_icon::MD_OUTLINE_ONDEMAND_VIDEO, r.center(), 20.0, col);
+                            }
+                            if resp.on_hover_text(tip).on_hover_cursor(if allowed { CursorIcon::PointingHand } else { CursorIcon::NotAllowed }).clicked() {
+                                let popup = if is_music {
+                                    crate::ui::room_media_add::AddMediaPopup::Music
+                                } else {
+                                    crate::ui::room_media_add::AddMediaPopup::Video
+                                };
+                                app.room_media_add = Some(Box::new(crate::ui::room_media_add::AddMediaState::new(popup, has_account)));
+                            }
+                        }
+                    }
+
                     #[cfg(feature = "mod_ferramentas")]
-                    // 6. Botao Ferramentas + Levantar a mao (somente quando a modificacao `ferramentas` esta instalada)
+                    // 7. Botao Ferramentas + Levantar a mao (somente quando a modificacao `ferramentas` esta instalada)
                     if app.has_modification(MOD_FERRAMENTAS) {
                         let tools_on = app.room_tools.as_ref().is_some_and(|rt| rt.panel_open);
                         // Igual ao site: `canOpenRoomTools` (permissao `tools` ou admin) e o contador
@@ -2143,8 +2028,8 @@ fn render_bottom_call_dock(
                             if tools_on { BORDER_STRONG } else { DOCK_NEUTRAL },
                             Stroke::NONE,
                             Rounding::same(DOCK_ROUND),
-                            "Ferramentas da sala",
-                            |p, c, col| icons::paint_tools(p, c, 18.0, col),
+                            "Ferramentas",
+                            |p, c, col| crate::ui::svg_icon::paint(p, "md_handyman", crate::ui::svg_icon::MD_HANDYMAN, c, 20.0, col),
                             Color32::WHITE,
                         );
                         if tool_count > 0 {
@@ -2249,12 +2134,21 @@ fn render_bottom_call_dock(
                     if hangup_resp.clicked() {
                         app.leave_room();
                     }
+                    // So a medida em uma linha conta; quebrada, a largura natural fica a anterior.
                     let row_w = ui.min_rect().right() - row_start;
-                    if (row_w - prev_w).abs() > 0.5 {
+                    if !wrapped && (row_w - prev_w).abs() > 0.5 {
                         ui.ctx().data_mut(|d| d.insert_temp(row_id, row_w));
                         ui.ctx().request_repaint();
                     }
-                });
+                };
+                if wrapped {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        row_body(ui)
+                    });
+                } else {
+                    ui.horizontal(|ui| row_body(ui));
+                }
                 }
             });
     }
@@ -2554,8 +2448,114 @@ fn render_split_dock_pill(
     (left_clicked, right_clicked)
 }
 
+/// Botoes da coluna do chat que o site poe acima da conversa (`roomManageRow`): "Tema da sala"
+/// (modificacao `temas`) e "Gerenciar sala" (modificacao `permissoes_chamada`, so para quem
+/// administra). `flex flex-wrap gap-2 mb-2`, botoes `rounded-lg border px-3 py-2 text-sm`.
+fn render_room_manage_row(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
+    #[allow(unused_mut)]
+    let mut buttons: Vec<(&'static str, u8)> = Vec::new();
+    #[cfg(feature = "mod_temas")]
+    if app.has_modification(crate::config::MOD_TEMAS) {
+        buttons.push((if app.room_theme_id.is_some() { "Trocar tema" } else { "Tema da sala" }, 1));
+    }
+    #[cfg(feature = "mod_permissoes_chamada")]
+    if app.has_modification(crate::config::MOD_PERMISSOES_CHAMADA) && app.is_room_manager() {
+        buttons.push(("Gerenciar sala", 2));
+    }
+    if buttons.is_empty() {
+        return;
+    }
+    let mut clicked = 0u8;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let w = (ui.available_width() - 8.0 * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+        for (label, id) in &buttons {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+            let p = ui.painter();
+            p.rect(
+                r,
+                Rounding::same(8.0),
+                if resp.hovered() { BG_ELEVATED } else { Color32::TRANSPARENT },
+                Stroke::new(1.0_f32, BORDER_STRONG),
+            );
+            let g = ui.fonts(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), TEXT_PRIMARY));
+            let total = 16.0 + 6.0 + g.size().x;
+            let x0 = r.center().x - total / 2.0;
+            let ic = pos2(x0 + 8.0, r.center().y);
+            if *id == 1 {
+                crate::ui::svg_icon::paint(p, "md_palette", crate::ui::svg_icon::MD_PALETTE, ic, 16.0, TEXT_PRIMARY);
+            } else {
+                crate::ui::svg_icon::paint_vb(p, "bs_gear_fill", crate::ui::svg_icon::BS_GEAR_FILL, (16.0, 16.0), ic, 14.0, TEXT_PRIMARY);
+            }
+            p.galley(pos2(x0 + 22.0, r.center().y - g.size().y / 2.0), g, TEXT_PRIMARY);
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                clicked = *id;
+            }
+        }
+    });
+    ui.add_space(8.0);
+    match clicked {
+        #[cfg(feature = "mod_temas")]
+        1 => {
+            let tok = app.config.account_token.clone();
+            let ctx = ui.ctx().clone();
+            let th = app
+                .themes_mod
+                .get_or_insert_with(|| Box::new(crate::ui::themes_view::ThemesState::new()));
+            th.hub_room_tab = true;
+            th.open_hub(tok, &ctx);
+        }
+        #[cfg(feature = "mod_permissoes_chamada")]
+        2 => {
+            let mgr = app
+                .manage_room_mod
+                .get_or_insert_with(|| Box::new(crate::app::ManageRoomModState::new()));
+            mgr.manage_room_view = crate::ui::manage_room_modal::ManageRoomView::Menu;
+            mgr.show_manage_room_modal = true;
+        }
+        _ => {}
+    }
+}
+
+/// Acoes do card da conta (`RoomAccountCard` `actions`): "Gravar chamada" e "Transcricao".
+fn account_card_actions(app: &GoLiveLiteApp) -> (bool, bool) {
+    #[cfg(feature = "mod_gravacao")]
+    let rec = app.has_modification(MOD_GRAVACAO);
+    #[cfg(not(feature = "mod_gravacao"))]
+    let rec = false;
+    #[cfg(feature = "mod_controle_remoto")]
+    let transcript = app.has_modification(MOD_CONTROLE_REMOTO);
+    #[cfg(not(feature = "mod_controle_remoto"))]
+    let transcript = false;
+    let _ = app;
+    (rec, transcript)
+}
+
+/// Altura do `RoomAccountCard` (p-3, avatar 40, linha de pontos, acoes, "Criar conta").
+fn account_card_height(app: &GoLiveLiteApp) -> f32 {
+    let (rec, tr) = account_card_actions(app);
+    let mut h = 24.0 + 40.0 + 8.0 + 34.0;
+    if rec || tr {
+        h += 8.0 + 34.0;
+    }
+    if app.logged_account.is_none() {
+        h += 8.0 + 36.0;
+    }
+    h
+}
+
+fn card_icon_button(ui: &mut egui::Ui, tip: &str, paint: impl FnOnce(&egui::Painter, egui::Pos2, Color32)) -> bool {
+    // `h-9 w-9 rounded-lg border border-zinc-800 text-zinc-400 hover:bg-zinc-900`
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let hov = resp.hovered();
+    ui.painter().rect(r, Rounding::same(8.0), if hov { BG_ELEVATED } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, BORDER_SUBTLE));
+    paint(ui.painter(), r.center(), if hov { TEXT_PRIMARY } else { TEXT_SECONDARY });
+    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 fn render_user_profile_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
     let display = app.effective_name().to_string();
+    let is_account = app.logged_account.is_some();
     let sub = if let Some(ref acc) = app.logged_account {
         format!("@{}", acc.username)
     } else {
@@ -2569,139 +2569,255 @@ fn render_user_profile_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
         .unwrap_or(TEXT_PRIMARY);
     let av_url = app.effective_self_avatar_url().map(|s| s.to_string());
     let av_tex = app.resolve_and_load_avatar(av_url.as_deref());
-    let initial = display
-        .chars()
-        .next()
-        .unwrap_or('U')
-        .to_uppercase()
-        .to_string();
-    let avatar_bg = avatar_color_for(&display);
+    let initial = display.chars().next().unwrap_or('U').to_uppercase().to_string();
+    let (show_rec, show_tr) = account_card_actions(app);
 
+    let mut open_themes = false;
+    let mut open_shop = false;
+    let mut open_settings = false;
+    let mut open_record = false;
+    let mut open_transcript = false;
+    let mut create_account = false;
+
+    // `mt-2 rounded-xl border border-zinc-800 bg-zinc-950 p-3`
     egui::Frame::none()
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(20.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::same(12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
-                // Avatar + pontinho online (clicavel para abrir proprio perfil apenas com mod `perfil`)
-                let can_open_profile = app.has_modification(MOD_PERFIL);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                // Avatar 40px (conta: a foto; convidado: inicial num quadrado arredondado).
+                let can_open_profile = app.has_modification(MOD_PERFIL) && is_account;
                 let (av_rect, av_resp) = ui.allocate_exact_size(
-                    Vec2::splat(30.0),
-                    if can_open_profile {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
+                    Vec2::splat(40.0),
+                    if can_open_profile { Sense::click() } else { Sense::hover() },
                 );
                 if let Some(tid) = av_tex {
-                    icons::paint_circular_avatar(
-                        ui.painter(),
-                        av_rect,
-                        tid,
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
-                    );
+                    icons::paint_circular_avatar(ui.painter(), av_rect, tid, Stroke::NONE);
                 } else {
-                    ui.painter().circle_filled(av_rect.center(), 15.0, avatar_bg);
-                    ui.painter().text(
-                        av_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(13.0),
-                        Color32::WHITE,
+                    let (a, b) = if is_account {
+                        (Color32::from_rgb(16, 185, 129), Color32::from_rgb(13, 148, 136))
+                    } else {
+                        (Color32::from_rgb(161, 161, 170), Color32::from_rgb(113, 113, 122))
+                    };
+                    ui.painter().rect_filled(av_rect, Rounding::same(12.0), a);
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(av_rect.center(), av_rect.max),
+                        Rounding { nw: 0.0, ne: 0.0, sw: 0.0, se: 12.0 },
+                        b.gamma_multiply(0.6),
                     );
+                    ui.painter().text(av_rect.center(), egui::Align2::CENTER_CENTER, &initial, egui::FontId::proportional(16.0), Color32::WHITE);
                 }
-                let dot_c = pos2(av_rect.right() - 2.0, av_rect.bottom() - 2.0);
-                ui.painter().circle_filled(dot_c, 4.0, BG_SURFACE);
-                ui.painter().circle_filled(dot_c, 2.8, EMERALD_BRIGHT);
                 #[cfg(feature = "mod_perfil")]
-                if can_open_profile
-                    && av_resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Ver meu perfil")
-                        .clicked()
-                {
+                if can_open_profile && av_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Ver seu perfil").clicked() {
                     app.open_self_profile();
                 }
+                #[cfg(not(feature = "mod_perfil"))]
+                let _ = av_resp;
 
-                ui.vertical(|ui| {
+                // Botoes da direita: [Temas] [Loja] [Configuracoes]
+                let mut n_btn = 1.0;
+                #[cfg(feature = "mod_temas")]
+                if app.has_modification(crate::config::MOD_TEMAS) {
+                    n_btn += 1.0;
+                }
+                #[cfg(feature = "mod_loja")]
+                if app.has_modification(crate::config::MOD_LOJA) {
+                    n_btn += 1.0;
+                }
+                let name_w = (ui.available_width() - n_btn * (36.0 + 12.0)).max(40.0);
+                ui.allocate_ui_with_layout(Vec2::new(name_w, 40.0), Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let nresp = ui.add(
-                            egui::Label::new(
-                                RichText::new(&display)
-                                    .size(12.0)
-                                    .semibold()
-                                    .color(name_color),
-                            )
-                            .truncate()
-                            .sense(if can_open_profile {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            }),
+                            egui::Label::new(RichText::new(&display).size(14.0).semibold().color(name_color))
+                                .truncate()
+                                .sense(if can_open_profile { Sense::click() } else { Sense::hover() }),
                         );
                         #[cfg(feature = "mod_perfil")]
-                        if can_open_profile
-                            && nresp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Ver meu perfil")
-                                .clicked()
-                        {
+                        if can_open_profile && nresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Ver seu perfil").clicked() {
                             app.open_self_profile();
                         }
                         #[cfg(not(feature = "mod_perfil"))]
                         let _ = nresp;
                         if let Some(tone) = verified_badge_tone(&flags) {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            icons::paint_verified_seal(ui.painter(), r.center(), 5.8, tone);
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint_verified_seal(ui.painter(), r.center(), 6.5, tone);
                         }
                     });
-                    ui.label(RichText::new(sub).size(10.5).color(TEXT_MUTED));
+                    ui.add(egui::Label::new(RichText::new(&sub).size(12.0).color(TEXT_MUTED)).truncate());
                 });
 
-                let gear_resp = icons::icon_button(
-                    ui,
-                    Vec2::splat(26.0),
-                    if app.show_user_settings_modal {
-                        Color32::from_rgb(42, 49, 60)
-                    } else {
-                        BG_ELEVATED
-                    },
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
-                    Rounding::same(8.0),
-                    "Configuracoes (Conta e Audio)",
-                    |p, c, col| icons::paint_gear(p, c, 13.0, col),
-                    if app.show_user_settings_modal {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_SECONDARY
-                    },
-                );
-                if gear_resp.clicked() {
-                    app.user_settings_tab = UserSettingsTab::Account;
-                    app.show_user_settings_modal = !app.show_user_settings_modal;
+                #[cfg(feature = "mod_temas")]
+                if app.has_modification(crate::config::MOD_TEMAS)
+                    && card_icon_button(ui, "Temas", |p, c, col| {
+                        crate::ui::svg_icon::paint(p, "md_palette", crate::ui::svg_icon::MD_PALETTE, c, 16.0, col)
+                    })
+                {
+                    open_themes = true;
                 }
-
-                // Direita: [Moeda + Pontos]
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    ui.label(
-                        RichText::new(pts_str)
-                            .size(12.5)
-                            .semibold()
-                            .color(GOLD),
-                    );
-                    let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icons::paint_coin(ui.painter(), cr.center(), 12.0, GOLD);
-                    cresp.on_hover_text("Seus pontos acumulados");
-                });
+                #[cfg(feature = "mod_loja")]
+                if app.has_modification(crate::config::MOD_LOJA)
+                    && card_icon_button(ui, "Loja de cosméticos", |p, c, col| {
+                        crate::ui::svg_icon::paint_vb(p, "bs_shop", crate::ui::svg_icon::BS_SHOP, (16.0, 16.0), c, 16.0, col)
+                    })
+                {
+                    open_shop = true;
+                }
+                if card_icon_button(ui, "Configurações", |p, c, col| {
+                    crate::ui::svg_icon::paint(p, "md_outline_settings", crate::ui::svg_icon::MD_OUTLINE_SETTINGS, c, 16.0, col)
+                }) {
+                    open_settings = true;
+                }
             });
+
+            // Pontos: `basis-full rounded-lg bg-zinc-900 px-3 py-2` com a moeda ambar.
+            let tip = if is_account {
+                "Pontos ganhos assistindo aos anúncios dos parceiros"
+            } else {
+                "Seus pontos de convidado ficam salvos só neste dispositivo"
+            };
+            let (pr, presp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(pr, Rounding::same(8.0), BG_ELEVATED);
+            icons::paint_coin(p, pos2(pr.left() + 19.0, pr.center().y), 13.0, AMBER);
+            let g = p.text(pos2(pr.left() + 31.0, pr.center().y), egui::Align2::LEFT_CENTER, "Pontos", egui::FontId::proportional(12.0), TEXT_SECONDARY);
+            p.text(pos2(g.right() + 6.0, pr.center().y), egui::Align2::LEFT_CENTER, &pts_str, egui::FontId::proportional(14.0), TEXT_PRIMARY);
+            presp.on_hover_text(tip);
+
+            // "Gravar chamada" | "Transcricao": lado a lado, larguras iguais.
+            if show_rec || show_tr {
+                #[allow(unused_mut)]
+                let mut rec_live: Option<u64> = None;
+                #[cfg(feature = "mod_gravacao")]
+                if let Some(ref r) = app.recording_mod {
+                    if r.is_recording() {
+                        rec_live = Some(r.active_duration_secs());
+                    }
+                }
+                #[allow(unused_mut)]
+                let mut tr_live = false;
+                #[cfg(feature = "mod_controle_remoto")]
+                if let Some(ref rc) = app.remote_ctrl_mod {
+                    tr_live = rc.stt_enabled;
+                }
+                if rec_live.is_some() {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let n = (show_rec as u8 + show_tr as u8) as f32;
+                    let w = (ui.available_width() - 8.0 * (n - 1.0)) / n;
+                    let action_btn = |ui: &mut egui::Ui, live: bool, accent: Color32, text: String, is_rec: bool| -> bool {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+                        let hov = resp.hovered();
+                        let p = ui.painter();
+                        if live {
+                            p.rect_filled(r, Rounding::same(8.0), if hov { accent.gamma_multiply(0.85) } else { accent });
+                        } else {
+                            p.rect(r, Rounding::same(8.0), if hov { accent.gamma_multiply(0.12) } else { BG_ELEVATED.gamma_multiply(0.7) }, Stroke::new(1.0_f32, if hov { accent.gamma_multiply(0.6) } else { BORDER_SUBTLE }));
+                        }
+                        let fg = if live { Color32::WHITE } else { accent };
+                        let g = ui.fonts(|f| f.layout_no_wrap(text, egui::FontId::proportional(12.0), fg));
+                        let total = 16.0 + 8.0 + g.size().x;
+                        let x0 = r.center().x - total / 2.0;
+                        let ic = pos2(x0 + 8.0, r.center().y);
+                        if live {
+                            p.circle_filled(ic, 4.0, Color32::WHITE);
+                        } else if is_rec {
+                            crate::ui::svg_icon::paint(p, "md_fiber_manual_record", crate::ui::svg_icon::MD_FIBER_MANUAL_RECORD, ic, 16.0, fg);
+                        } else {
+                            crate::ui::svg_icon::paint(p, "md_subtitles", crate::ui::svg_icon::MD_SUBTITLES, ic, 16.0, fg);
+                        }
+                        p.galley(pos2(x0 + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+                        resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    };
+                    if show_rec {
+                        let txt = match rec_live {
+                            Some(s) => format!("{}:{:02}", s / 60, s % 60),
+                            None => "Gravar chamada".to_string(),
+                        };
+                        if action_btn(ui, rec_live.is_some(), Color32::from_rgb(220, 38, 38), txt, true) {
+                            open_record = true;
+                        }
+                    }
+                    if show_tr {
+                        let txt = if tr_live { "Transcrevendo" } else { "Transcrição" }.to_string();
+                        if action_btn(ui, tr_live, Color32::from_rgb(124, 58, 237), txt, false) {
+                            open_transcript = true;
+                        }
+                    }
+                });
+            }
+
+            // Convidado: "Criar conta ou entrar" (branco, cheio).
+            if !is_account {
+                // `flex w-full items-center justify-center gap-1.5 rounded-lg bg-zinc-50 px-3 py-2`
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::same(8.0),
+                    if resp.hovered() { Color32::from_rgb(228, 228, 231) } else { Color32::from_rgb(250, 250, 250) },
+                );
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Criar conta ou entrar",
+                    egui::FontId::proportional(14.0),
+                    Color32::from_rgb(9, 9, 11),
+                );
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    create_account = true;
+                }
+            }
         });
+
+    let ctx = ui.ctx().clone();
+    if open_settings {
+        app.user_settings_tab = UserSettingsTab::Account;
+        app.show_user_settings_modal = !app.show_user_settings_modal;
+    }
+    if create_account {
+        app.show_login_box = true;
+    }
+    #[cfg(feature = "mod_temas")]
+    if open_themes {
+        let tok = app.config.account_token.clone();
+        let th = app
+            .themes_mod
+            .get_or_insert_with(|| Box::new(crate::ui::themes_view::ThemesState::new()));
+        th.hub_room_tab = false;
+        th.open_hub(tok, &ctx);
+    }
+    #[cfg(feature = "mod_loja")]
+    if open_shop {
+        let tok = app.config.account_token.clone();
+        let st = app
+            .store_mod
+            .get_or_insert_with(|| Box::new(crate::ui::store_view::StoreState::new()));
+        st.open_with_tab(crate::ui::store_view::StoreTab::NameColor, tok, &ctx);
+    }
+    #[cfg(feature = "mod_gravacao")]
+    if open_record {
+        let rc = app
+            .recording_mod
+            .get_or_insert_with(|| Box::new(crate::media::recorder::RecordingModState::new()));
+        rc.open = !rc.open;
+    }
+    #[cfg(feature = "mod_controle_remoto")]
+    if open_transcript {
+        let rc = app
+            .remote_ctrl_mod
+            .get_or_insert_with(|| Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new()));
+        rc.open = !rc.open;
+    }
+    let _ = (open_themes, open_shop, open_record, open_transcript, &ctx);
 }
 
 fn render_room_info_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3168,10 +3284,10 @@ fn render_single_tile_entry(
             })
             .unwrap_or((false, 0, false));
         (
-            has_rec_mod && allowed_rec && !tile.is_stopped_by_us,
+            has_rec_mod && (app.config.tile_record_mode || rec_this) && allowed_rec && !tile.is_stopped_by_us,
             rec_this,
             elapsed,
-            has_rec_mod && allowed_clips && !tile.is_stopped_by_us,
+            has_rec_mod && app.config.clips_buffer_enabled && allowed_clips && !tile.is_stopped_by_us,
             ready,
         )
     };
@@ -3734,9 +3850,9 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
             })
             .unwrap_or((false, false));
         (
-            has_rec_mod && allowed_rec && !tile.is_stopped_by_us,
+            has_rec_mod && (app.config.tile_record_mode || rec_this) && allowed_rec && !tile.is_stopped_by_us,
             rec_this,
-            has_rec_mod && allowed_clips && !tile.is_stopped_by_us,
+            has_rec_mod && app.config.clips_buffer_enabled && allowed_clips && !tile.is_stopped_by_us,
             ready,
         )
     };

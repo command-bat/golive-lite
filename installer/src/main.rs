@@ -2319,6 +2319,16 @@ fn perform_uninstall_with_progress(
         reg_delete_value(RUN_SUBKEY, LEGACY_RUN_VALUE_NAME);
         reg_delete_key(UNINSTALL_SUBKEY);
         reg_delete_key(LEGACY_UNINSTALL_SUBKEY);
+        // Protocolo `golive-lite://` do login social (criado pelo app no primeiro uso).
+        // `RegDeleteKeyW` nao apaga chave com subchaves: da mais funda para a raiz.
+        for k in [
+            "Software\\Classes\\golive-lite\\shell\\open\\command",
+            "Software\\Classes\\golive-lite\\shell\\open",
+            "Software\\Classes\\golive-lite\\shell",
+            "Software\\Classes\\golive-lite",
+        ] {
+            reg_delete_key(k);
+        }
         cleanup_legacy_shortcuts();
         if let Some(sm_lnk) = start_menu_shortcut_path() {
             let _ = fs::remove_file(sm_lnk);

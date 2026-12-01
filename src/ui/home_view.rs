@@ -187,7 +187,7 @@ fn render_dropdown_item(ui: &mut egui::Ui, label: &str, icon: Option<(&'static s
 /// "Entrar na conta": copia do `AccountModal` + `LoginForm` do site (fundo `bg-black/50`,
 /// cartao `max-w-md rounded-2xl p-8 bg-zinc-950`, campos `h-11 rounded-lg`, botao claro).
 /// Criar conta e "Esqueci minha senha" abrem o site (com o aviso de link externo).
-fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+pub(crate) fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     if !app.show_login_box || app.logged_account.is_some() {
         return;
     }
@@ -242,6 +242,11 @@ fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(w - 64.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    // Voltou do provedor como cadastro novo: o passo "Quase lá" toma o lugar do formulario.
+                    if app.oauth.as_ref().is_some_and(|o| o.ticket.is_some()) {
+                        crate::ui::oauth_login::render_ticket_step(app, ui);
+                        return;
+                    }
                     if app.signup.is_some() {
                         let (sub, back, to_login) = render_signup_body(app, ui);
                         submit_signup |= sub;
@@ -251,6 +256,8 @@ fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     }
                     ui.label(RichText::new("Entrar na conta").size(20.0).semibold().color(ZINC_50));
                     ui.add_space(24.0);
+                    // Google/Discord/Apple em cima, separados do formulario por "ou" (`LoginForm`).
+                    crate::ui::oauth_login::render_buttons(app, ui);
 
                     // Campo: rotulo `text-sm font-medium text-zinc-300` + `h-11 rounded-lg`
                     let field = |ui: &mut egui::Ui, text: &mut String, password: bool, id: &str, invalid: bool| {
@@ -414,6 +421,11 @@ fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         app.show_login_box = false;
         app.login_error = None;
         app.signup = None;
+        // Fechar desiste do cadastro pelo provedor; um login ainda no navegador continua valendo.
+        if let Some(o) = app.oauth.as_mut() {
+            o.ticket = None;
+        }
+        crate::ui::oauth_login::on_modal_closed(app);
     }
 }
 
@@ -494,11 +506,16 @@ fn signup_note(ui: &mut egui::Ui, error: Option<&str>, hint: Option<(String, Col
 fn render_signup_body(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) -> (bool, bool, bool) {
     const HINT: Color32 = Color32::from_rgb(161, 161, 170);
     let (mut submit, mut back, mut to_login) = (false, false, false);
+    if app.signup.is_none() {
+        return (false, false, false);
+    }
+    ui.label(RichText::new("Criar conta").size(20.0).semibold().color(Color32::from_rgb(250, 250, 250)));
+    ui.add_space(24.0);
+    // Google/Discord/Apple em cima, separados do formulario por "ou" (como o `CreateAccountForm`).
+    crate::ui::oauth_login::render_buttons(app, ui);
     let Some(form) = app.signup.as_mut() else {
         return (false, false, false);
     };
-    ui.label(RichText::new("Criar conta").size(20.0).semibold().color(Color32::from_rgb(250, 250, 250)));
-    ui.add_space(24.0);
 
     // Nome de exibicao
     signup_label(ui, "Nome de exibição");

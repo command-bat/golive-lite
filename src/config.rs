@@ -117,6 +117,9 @@ pub struct AppConfig {
     pub worn_theme_id: Option<String>,
     #[serde(default)]
     pub clips_buffer_enabled: bool,
+    /// "Gravação" do menu da sala (`recordingMode` do site): botao de gravar em cada tela/camera.
+    #[serde(default)]
+    pub tile_record_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -162,6 +165,7 @@ impl Default for AppConfig {
             room_theme_opt_out: false,
             worn_theme_id: None,
             clips_buffer_enabled: false,
+            tile_record_mode: false,
         }
     }
 }
