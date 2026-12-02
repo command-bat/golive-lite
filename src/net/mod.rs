@@ -1,6 +1,8 @@
 pub mod auth;
 #[cfg(feature = "mod_chat_avancado")]
 pub mod chat_adv;
+#[cfg(feature = "mod_discord_rpc")]
+pub mod discord_rpc;
 #[cfg(feature = "mod_ferramentas")]
 pub mod doc_html;
 #[cfg(feature = "mod_mensagens")]
@@ -9,10 +11,18 @@ pub mod dm;
 pub mod groups;
 pub mod gift;
 pub mod http_client;
+#[cfg(feature = "mod_telas_completas")]
+pub mod native_pages;
+#[cfg(feature = "mod_modo_streamer")]
+pub mod obs_token;
 #[cfg(feature = "mod_paginas_golive")]
 pub mod pages_api;
+#[cfg(feature = "mod_camera_celular")]
+pub mod phone_camera;
 pub mod pro;
 pub mod protocol;
+#[cfg(feature = "mod_camera_celular")]
+pub mod qr_gen;
 #[cfg(feature = "mod_controle_remoto")]
 pub mod remote_ctrl;
 #[cfg(feature = "mod_midia_sala")]

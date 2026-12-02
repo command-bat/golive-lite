@@ -87,6 +87,7 @@ fn regular(size: f32) -> FontId {
 
 pub struct GroupsModState {
     pub overlay_open: bool,
+    pub show_dms: bool,
     pub show_explore: bool,
     pub show_create_group: bool,
     pub my_groups: Vec<GroupSummary>,
@@ -159,6 +160,7 @@ impl GroupsModState {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             overlay_open: false,
+            show_dms: false,
             show_explore: false,
             show_create_group: false,
             my_groups: Vec::new(),
@@ -235,6 +237,13 @@ impl GroupsModState {
         }
     }
 
+    pub fn open_messages(&mut self) {
+        self.overlay_open = true;
+        self.show_dms = true;
+        self.show_explore = false;
+        self.show_create_group = false;
+    }
+
     fn open_group(&mut self, gid: &str, token: Option<String>, ctx: &egui::Context) {
         if self.selected_group_id.as_deref() != Some(gid) {
             self.selected_group_id = Some(gid.to_string());
@@ -251,6 +260,7 @@ impl GroupsModState {
             self.creating_channel = None;
         }
         self.overlay_open = true;
+        self.show_dms = false;
         self.show_explore = false;
         if let Some(tok) = token {
             spawn_load_group_detail(gid.to_string(), tok, self.tx.clone(), ctx.clone());
@@ -576,6 +586,8 @@ struct Clicks {
     /// "Buscar em grupos publicos" com o texto da busca do trilho.
     search_public_groups: Option<String>,
     open_group: Option<String>,
+    open_dms: bool,
+    select_dm: Option<(String, String)>,
     explore: bool,
     create: bool,
     open_channel: Option<String>,
@@ -600,6 +612,11 @@ struct Clicks {
     set_member_roles: Option<(String, String, Vec<String>)>,
     dm_user: Option<(String, String)>,
     typing: Option<(String, String)>,
+    call_mic: bool,
+    call_deafen: bool,
+    call_screen: bool,
+    call_camera: bool,
+    call_hangup: bool,
 }
 
 /// Um item do trilho (`tileBase`): `h-12 rounded-xl px-1`, fundo zinc-900 no aberto, a barrinha
@@ -646,6 +663,7 @@ fn render_rail_inner(
     in_call_group: Option<&str>,
     page_open: bool,
     room_call: Option<(&str, bool)>,
+    dm_badge: Option<u64>,
     c: &mut Clicks,
 ) {
     card(ui, rect);
@@ -669,8 +687,35 @@ fn render_rail_inner(
             query.clear();
         }
     }
+    // Mensagens diretas (atalho `/groups/messages/`)
+    if let Some(unread) = dm_badge {
+        let active_dm = page_open && st.show_dms;
+        if rail_tile(&mut ui, rail_w, active_dm, "Mensagens diretas", |p, f| {
+            if !active_dm {
+                p.rect_filled(f, Rounding::same(12.0), Z900);
+            }
+            svg_icon::paint(
+                p,
+                "md_chat_bubble_outline",
+                svg_icon::MD_CHAT_BUBBLE_OUTLINE,
+                f.center(),
+                20.0,
+                if active_dm { EMERALD_500 } else { Z300 },
+            );
+            if unread > 0 {
+                let label = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+                let gal = p.layout_no_wrap(label, semibold(10.0), Color32::WHITE);
+                let w = (gal.size().x + 8.0).max(18.0);
+                let b = Rect::from_min_size(pos2(f.right() + 6.0 - w, f.top() - 6.0), vec2(w, 18.0));
+                p.rect(b, Rounding::same(9.0), EMERALD_600, Stroke::new(2.0_f32, Z950));
+                p.galley(b.center() - gal.size() / 2.0, gal, Color32::WHITE);
+            }
+        }) {
+            c.open_dms = true;
+        }
+    }
     // Explorar grupos (o globo)
-    if rail_tile(&mut ui, rail_w, page_open && st.show_explore, "Explorar grupos", |p, f| {
+    if rail_tile(&mut ui, rail_w, page_open && !st.show_dms && st.show_explore, "Explorar grupos", |p, f| {
         p.rect_filled(f, Rounding::same(12.0), Z900);
         crate::ui::icons::paint_globe(p, f.center(), 20.0, Z300);
     }) {
@@ -796,7 +841,7 @@ fn render_rail_inner(
         .show(&mut ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for g in st.my_groups.iter().filter(|g| !filtering || matches(&g.name)) {
-                let active = page_open && !st.show_explore && st.selected_group_id.as_deref() == Some(g.id.as_str());
+                let active = page_open && !st.show_dms && !st.show_explore && st.selected_group_id.as_deref() == Some(g.id.as_str());
                 let tex = icons.get(&g.id).copied();
                 let in_call = in_call_group == Some(g.id.as_str());
                 if rail_tile(ui, rail_w, active, &g.name, |p, f| {
@@ -848,15 +893,34 @@ pub fn render_group_rail(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egui:
     let icons = group_icons(app);
     let in_call = in_call_group(app);
     let room_call = room_call_of(app);
+    #[cfg(feature = "mod_mensagens")]
+    let dm_badge = if app.has_modification(crate::config::MOD_MENSAGENS) && app.logged_account.is_some() {
+        Some(app.dm_mod.as_ref().map_or(0, |d| d.total_unread))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "mod_mensagens"))]
+    let dm_badge: Option<u64> = None;
+    #[cfg(feature = "mod_mensagens")]
+    let is_dm_call = app
+        .dm_mod
+        .as_ref()
+        .is_some_and(|d| d.ongoing_dm_call.is_some());
+    #[cfg(not(feature = "mod_mensagens"))]
+    let is_dm_call = false;
     let Some(st) = app.groups_mod.as_mut() else { return };
     st.ensure_loaded(token.clone(), ctx);
     st.drain_events(token.clone(), ctx);
     let mut c = Clicks::default();
     let rect = ui.max_rect();
     let page_open = st.overlay_open;
-    render_rail_inner(ui, rect, st, &icons, in_call.as_deref(), page_open, room_call.as_ref().map(|(n, a)| (n.as_str(), *a)), &mut c);
+    render_rail_inner(ui, rect, st, &icons, in_call.as_deref(), page_open, room_call.as_ref().map(|(n, a)| (n.as_str(), *a)), dm_badge, &mut c);
     if apply_rail_clicks(st, c, token, ctx) {
-        app.room_docked = false;
+        if is_dm_call {
+            st.open_messages();
+        } else {
+            app.room_docked = false;
+        }
     }
 }
 
@@ -881,9 +945,13 @@ fn apply_rail_clicks(st: &mut GroupsModState, c: Clicks, token: Option<String>, 
     if let Some(q) = c.search_public_groups {
         st.search_public = q;
         st.overlay_open = true;
+        st.show_dms = false;
         st.show_explore = true;
         st.show_create_group = false;
         spawn_load_public_groups(st.search_public.clone(), token.clone(), st.tx.clone(), ctx.clone());
+    }
+    if c.open_dms {
+        st.open_messages();
     }
     if let Some(gid) = open_group {
         st.show_create_group = false;
@@ -891,6 +959,7 @@ fn apply_rail_clicks(st: &mut GroupsModState, c: Clicks, token: Option<String>, 
     }
     if c.explore {
         st.overlay_open = true;
+        st.show_dms = false;
         st.show_explore = true;
         st.show_create_group = false;
         spawn_load_public_groups(st.search_public.clone(), token, st.tx.clone(), ctx.clone());
@@ -899,6 +968,7 @@ fn apply_rail_clicks(st: &mut GroupsModState, c: Clicks, token: Option<String>, 
     }
     if c.back_to_room {
         st.overlay_open = false;
+        st.show_dms = false;
         st.show_explore = false;
     }
     c.back_to_room
@@ -1052,10 +1122,70 @@ pub fn render_groups_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         }
     }
 
-    let Some(st) = app.groups_mod.as_mut() else { return };
+    #[cfg(feature = "mod_mensagens")]
+    let has_dm_mod = app.has_modification(crate::config::MOD_MENSAGENS) && logged_in;
+    #[cfg(not(feature = "mod_mensagens"))]
+    let has_dm_mod = false;
+
+    #[cfg(feature = "mod_mensagens")]
+    let (dm_badge, dm_quick, active_dm_uid): (Option<u64>, Vec<(String, String, u64)>, Option<String>) = if has_dm_mod {
+        if let Some(tok) = token.clone() {
+            let dm = app
+                .dm_mod
+                .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+            dm.sync_on_login(tok, ctx);
+        }
+        let (unread, active_uid, wanted) = app
+            .dm_mod
+            .as_ref()
+            .map(|dm| {
+                let mut rows = dm.threads.iter().collect::<Vec<_>>();
+                rows.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
+                let list = rows
+                    .into_iter()
+                    .take(6)
+                    .map(|t| {
+                        let lbl = if t.display_name.is_empty() {
+                            t.username.clone()
+                        } else {
+                            t.display_name.clone()
+                        };
+                        (t.user_id.clone(), lbl, t.avatar_url.clone(), t.unread_count)
+                    })
+                    .collect::<Vec<_>>();
+                (Some(dm.total_unread), dm.active_user_id.clone(), list)
+            })
+            .unwrap_or((Some(0), None, Vec::new()));
+        let mut quick = Vec::with_capacity(wanted.len());
+        for (uid, lbl, av_url, u_cnt) in wanted {
+            if let Some(tex) = app.resolve_and_load_avatar(av_url.as_deref()) {
+                avatars.entry(uid.clone()).or_insert(tex);
+            }
+            quick.push((uid, lbl, u_cnt));
+        }
+        (unread, quick, active_uid)
+    } else {
+        (None, Vec::new(), None)
+    };
+    #[cfg(not(feature = "mod_mensagens"))]
+    let (dm_badge, dm_quick, active_dm_uid): (Option<u64>, Vec<(String, String, u64)>, Option<String>) =
+        (None, Vec::new(), None);
+
+    let mic_on = app.mic.state.enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let deafened = app.mixer.deafened.load(std::sync::atomic::Ordering::Relaxed);
+    let sharing = !app.active_screen_slots.is_empty();
+    let cam_on = app.camera_active;
+    let docked_call_name = current_room.as_deref().map(|r| {
+        app.call_dock_label.clone().unwrap_or_else(|| {
+            crate::net::protocol::split_private_room_handle(r)
+                .map(|(n, _)| n.to_string())
+                .unwrap_or_else(|| r.to_string())
+        })
+    });
+
     let mut c = Clicks::default();
     let screen = ctx.screen_rect();
-    let dock_space = if current_room.is_some() { 64.0 } else { 0.0 };
+    let dock_space = 0.0_f32;
 
     egui::Area::new(egui::Id::new("golive_groups_page"))
         .order(egui::Order::Middle)
@@ -1064,57 +1194,263 @@ pub fn render_groups_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(full, Rounding::ZERO, PAGE);
 
-            // --- Barra de cima: `border-b border-white/10 bg-zinc-950 px-4 py-2` ---
-            let hdr = Rect::from_min_size(full.min, vec2(full.width(), 52.0));
-            ui.painter().rect_filled(hdr, Rounding::ZERO, Z950);
-            ui.painter().hline(hdr.x_range(), hdr.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
-            let home = Rect::from_center_size(pos2(hdr.left() + 16.0 + 16.0, hdr.center().y), vec2(32.0, 32.0));
-            let hresp = ui.interact(home, ui.id().with("grp_home"), Sense::click());
-            if hresp.hovered() {
-                ui.painter().rect_filled(home, Rounding::same(8.0), Z900);
-            }
-            svg_icon::paint(ui.painter(), "md_home", svg_icon::MD_HOME, home.center(), 20.0, if hresp.hovered() { Z50 } else { Z400 });
-            if hresp.on_hover_text("Voltar ao início").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                c.close = true;
-            }
-            ui.painter().vline(home.right() + 8.0, (hdr.center().y - 12.0)..=(hdr.center().y + 12.0), Stroke::new(1.0_f32, Z800));
-            let title = if st.show_explore { "Explorar grupos".to_string() } else { st.info.name.clone() };
-            ui.painter().text(pos2(home.right() + 18.0, hdr.center().y), Align2::LEFT_CENTER, title, semibold(14.0), Z100);
+            let dm_area_rect: Option<Rect> = {
+                let Some(st) = app.groups_mod.as_mut() else { return };
 
-            // --- Corpo: `flex gap-3 p-3` ---
-            let body = Rect::from_min_max(pos2(full.left() + 12.0, hdr.bottom() + 12.0), pos2(full.right() - 12.0, full.bottom() - 12.0 - dock_space));
-            let rail = Rect::from_min_size(body.min, vec2(70.0, body.height()));
-            render_rail_inner(ui, rail, st, &icons, in_call.as_deref(), true, room_call.as_ref().map(|(n, a)| (n.as_str(), *a)), &mut c);
+                // --- Barra de cima: `border-b border-white/10 bg-zinc-950 px-4 py-2` ---
+                let hdr = Rect::from_min_size(full.min, vec2(full.width(), 52.0));
+                ui.painter().rect_filled(hdr, Rounding::ZERO, Z950);
+                ui.painter().hline(hdr.x_range(), hdr.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
+                let home = Rect::from_center_size(pos2(hdr.left() + 16.0 + 16.0, hdr.center().y), vec2(32.0, 32.0));
+                let hresp = ui.interact(home, ui.id().with("grp_home"), Sense::click());
+                if hresp.hovered() {
+                    ui.painter().rect_filled(home, Rounding::same(8.0), Z900);
+                }
+                svg_icon::paint(ui.painter(), "md_home", svg_icon::MD_HOME, home.center(), 20.0, if hresp.hovered() { Z50 } else { Z400 });
+                if hresp.on_hover_text("Voltar ao início").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    c.close = true;
+                }
 
-            let rest = Rect::from_min_max(pos2(rail.right() + 12.0, body.top()), body.max);
-            if !logged_in {
-                card(ui, rest);
-                ui.painter().text(rest.center(), Align2::CENTER_CENTER, "Entre na sua conta para usar os grupos.", regular(14.0), Z400);
-                return;
-            }
-            if st.show_explore {
-                render_explore(ui, rest, st, &icons, &mut c);
-                return;
-            }
-            let Some(gid) = st.selected_group_id.clone() else {
-                card(ui, rest);
-                ui.painter().text(rest.center(), Align2::CENTER_CENTER, "Escolha um grupo no trilho.", regular(14.0), Z400);
-                return;
+                let mut x = home.right() + 10.0;
+                ui.painter().vline(x, (hdr.center().y - 12.0)..=(hdr.center().y + 12.0), Stroke::new(1.0_f32, Z800));
+                x += 10.0;
+
+                if has_dm_mod {
+                    let dm_btn = Rect::from_center_size(pos2(x + 16.0, hdr.center().y), vec2(34.0, 32.0));
+                    let dresp = ui.interact(dm_btn, ui.id().with("grp_top_dms"), Sense::click());
+                    let dm_active = st.show_dms;
+                    ui.painter().rect(
+                        dm_btn,
+                        Rounding::same(8.0),
+                        if dm_active || dresp.hovered() { Z900 } else { Color32::TRANSPARENT },
+                        Stroke::new(1.0_f32, if dm_active { EMERALD_500 } else { Color32::TRANSPARENT }),
+                    );
+                    svg_icon::paint(
+                        ui.painter(),
+                        "md_chat_bubble_outline",
+                        svg_icon::MD_CHAT_BUBBLE_OUTLINE,
+                        dm_btn.center(),
+                        18.0,
+                        if dm_active { EMERALD_500 } else { Z300 },
+                    );
+                    if let Some(unread) = dm_badge.filter(|&n| n > 0) {
+                        let lbl = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+                        let g = ui.painter().layout_no_wrap(lbl, semibold(9.5), Color32::WHITE);
+                        let bw = (g.size().x + 6.0).max(15.0);
+                        let br = Rect::from_min_size(pos2(dm_btn.right() - bw + 4.0, dm_btn.top() - 3.0), vec2(bw, 15.0));
+                        ui.painter().rect_filled(br, Rounding::same(7.5), EMERALD_600);
+                        ui.painter().galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
+                    }
+                    if dresp
+                        .on_hover_text("Mensagens diretas (/groups/messages/)")
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        c.open_dms = true;
+                    }
+                    x = dm_btn.right() + 8.0;
+
+                    for (uid, lbl, u_cnt) in &dm_quick {
+                        let av = Rect::from_center_size(pos2(x + 14.0, hdr.center().y), vec2(28.0, 28.0));
+                        let aresp = ui.interact(av, ui.id().with(("grp_top_dm_av", uid)), Sense::click());
+                        let is_sel = st.show_dms && active_dm_uid.as_deref() == Some(uid.as_str());
+                        paint_avatar(ui.painter(), av, avatars.get(uid).copied(), lbl);
+                        if is_sel || aresp.hovered() {
+                            ui.painter().circle_stroke(
+                                av.center(),
+                                15.0,
+                                Stroke::new(1.5_f32, if is_sel { EMERALD_500 } else { Z400 }),
+                            );
+                        }
+                        if *u_cnt > 0 {
+                            ui.painter().circle(
+                                pos2(av.right() - 2.0, av.bottom() - 2.0),
+                                4.5,
+                                EMERALD_500,
+                                Stroke::new(1.5_f32, Z950),
+                            );
+                        }
+                        if aresp
+                            .on_hover_text(format!("Mensagem direta com {lbl}"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            c.select_dm = Some((uid.clone(), lbl.clone()));
+                        }
+                        x = av.right() + 6.0;
+                    }
+                    ui.painter().vline(x + 2.0, (hdr.center().y - 12.0)..=(hdr.center().y + 12.0), Stroke::new(1.0_f32, Z800));
+                    x += 12.0;
+                }
+
+                let title = if st.show_dms {
+                    "Mensagens diretas".to_string()
+                } else if st.show_explore {
+                    "Explorar grupos".to_string()
+                } else {
+                    st.info.name.clone()
+                };
+
+                // Controles centralizados da chamada na barra superior (quando está em ligação em qualquer tela do shell).
+                if let Some(ref call_lbl) = docked_call_name {
+                    let show_back = !st.show_dms;
+                    let btns_w = 5.0 * 36.0 + 4.0 * 4.0 + 16.0;
+                    let label_w = if show_back {
+                        let g = ui.fonts(|f| f.layout_no_wrap(call_lbl.clone(), semibold(13.0), Z100));
+                        (g.size().x + 36.0).clamp(90.0, 190.0) + 6.0
+                    } else {
+                        0.0
+                    };
+                    let pill_w = label_w + btns_w;
+                    let pill_r = Rect::from_center_size(hdr.center(), vec2(pill_w, 38.0));
+                    let max_title_w = pill_r.left() - x - 14.0;
+                    if !st.show_dms && max_title_w > 70.0 {
+                        let mut job = egui::text::LayoutJob::simple_singleline(title, semibold(14.0), Z100);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(max_title_w);
+                        let g = ui.fonts(|f| f.layout_job(job));
+                        ui.painter().galley(pos2(x, hdr.center().y - g.size().y / 2.0), g, Z100);
+                    }
+                    ui.painter().rect(
+                        pill_r,
+                        Rounding::same(10.0),
+                        Z900,
+                        Stroke::new(1.0_f32, Z800),
+                    );
+                    let mut bar_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(pill_r.shrink2(vec2(8.0, 3.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    bar_ui.spacing_mut().item_spacing.x = 4.0;
+                    if show_back {
+                        let (r, resp) = bar_ui.allocate_exact_size(vec2(label_w - 6.0, 32.0), Sense::click());
+                        if resp.hovered() {
+                            bar_ui.painter().rect_filled(r, Rounding::same(8.0), Z800);
+                        }
+                        let t = bar_ui.input(|i| i.time);
+                        let pulse = 0.55 + 0.45 * ((t * std::f64::consts::PI).cos() as f32).abs();
+                        bar_ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                        bar_ui.painter().circle_filled(
+                            pos2(r.left() + 12.0, r.center().y),
+                            4.0,
+                            EMERALD_500.gamma_multiply(pulse),
+                        );
+                        let mut job = egui::text::LayoutJob::simple_singleline(call_lbl.clone(), semibold(13.0), Z100);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 28.0).max(24.0));
+                        let g = bar_ui.fonts(|f| f.layout_job(job));
+                        bar_ui.painter().galley(pos2(r.left() + 22.0, r.center().y - g.size().y / 2.0), g, Z100);
+                        if resp
+                            .on_hover_text("Voltar para a chamada")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            c.back_to_room = true;
+                        }
+                    }
+                    let top_call_btn = |ui: &mut egui::Ui,
+                                        tip: &str,
+                                        fill: Color32,
+                                        hover: Color32,
+                                        paint: &dyn Fn(&egui::Painter, egui::Pos2, Color32)| {
+                        let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
+                        ui.painter().rect_filled(r, Rounding::same(8.0), if resp.hovered() { hover } else { fill });
+                        paint(ui.painter(), r.center(), Color32::WHITE);
+                        resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    };
+                    if top_call_btn(
+                        &mut bar_ui,
+                        if mic_on { "Desligar microfone" } else { "Ligar microfone" },
+                        if mic_on { Z800 } else { RED_600 },
+                        if mic_on { Z700 } else { Color32::from_rgb(239, 68, 68) },
+                        &|p, ctr, col| crate::ui::icons::paint_mic(p, ctr, 18.0, col, !mic_on),
+                    ) {
+                        c.call_mic = true;
+                    }
+                    if top_call_btn(
+                        &mut bar_ui,
+                        if deafened { "Ativar áudio" } else { "Desativar áudio" },
+                        if deafened { RED_600 } else { Z800 },
+                        if deafened { Color32::from_rgb(239, 68, 68) } else { Z700 },
+                        &|p, ctr, col| crate::ui::icons::paint_headphones(p, ctr, 18.0, col, deafened),
+                    ) {
+                        c.call_deafen = true;
+                    }
+                    if top_call_btn(
+                        &mut bar_ui,
+                        if sharing { "Parar compartilhamento" } else { "Compartilhar tela" },
+                        if sharing { EMERALD_600 } else { Z800 },
+                        if sharing { EMERALD_500 } else { Z700 },
+                        &|p, ctr, col| crate::ui::icons::paint_screen(p, ctr, 18.0, col),
+                    ) {
+                        c.call_screen = true;
+                    }
+                    if top_call_btn(
+                        &mut bar_ui,
+                        if cam_on { "Desligar câmera" } else { "Ligar câmera" },
+                        if cam_on { EMERALD_600 } else { Z800 },
+                        if cam_on { EMERALD_500 } else { Z700 },
+                        &|p, ctr, col| crate::ui::icons::paint_camera(p, ctr, 18.0, col),
+                    ) {
+                        c.call_camera = true;
+                    }
+                    if top_call_btn(
+                        &mut bar_ui,
+                        "Encerrar chamada",
+                        RED_600,
+                        Color32::from_rgb(239, 68, 68),
+                        &|p, ctr, col| crate::ui::icons::paint_hangup(p, ctr, 16.0, col),
+                    ) {
+                        c.call_hangup = true;
+                    }
+                } else {
+                    ui.painter().text(pos2(x, hdr.center().y), Align2::LEFT_CENTER, title, semibold(14.0), Z100);
+                }
+
+                // --- Corpo: `flex gap-3 p-3` ---
+                let body = Rect::from_min_max(pos2(full.left() + 12.0, hdr.bottom() + 12.0), pos2(full.right() - 12.0, full.bottom() - 12.0 - dock_space));
+                let rail = Rect::from_min_size(body.min, vec2(70.0, body.height()));
+                render_rail_inner(ui, rail, st, &icons, in_call.as_deref(), true, room_call.as_ref().map(|(n, a)| (n.as_str(), *a)), dm_badge, &mut c);
+
+                let rest = Rect::from_min_max(pos2(rail.right() + 12.0, body.top()), body.max);
+                if st.show_dms && has_dm_mod {
+                    Some(rest)
+                } else if !logged_in {
+                    card(ui, rest);
+                    ui.painter().text(rest.center(), Align2::CENTER_CENTER, "Entre na sua conta para usar os grupos.", regular(14.0), Z400);
+                    None
+                } else if st.show_explore {
+                    render_explore(ui, rest, st, &icons, &mut c);
+                    None
+                } else if let Some(gid) = st.selected_group_id.clone() {
+                    let wide = rest.width() >= 900.0;
+                    let rooms_w = 248.0;
+                    let members_w = if wide { 240.0 } else { 0.0 };
+                    let rooms = Rect::from_min_size(rest.min, vec2(rooms_w, rest.height()));
+                    render_rooms_panel(ui, rooms, st, &gid, &avatars, banner_tex, current_room.as_deref(), &mut c);
+                    let mid_right = if wide { rest.right() - members_w - 12.0 } else { rest.right() };
+                    let mid = Rect::from_min_max(pos2(rooms.right() + 12.0, rest.top()), pos2(mid_right, rest.bottom()));
+                    render_text_channel(ui, mid, st, &gid, &my_id, has_chat_adv, &avatars, &emojis, &images, &mut c);
+                    if wide {
+                        let mem = Rect::from_min_max(pos2(mid.right() + 12.0, rest.top()), rest.max);
+                        render_members(ui, mem, st, &avatars, &my_id, &mut c);
+                    }
+                    None
+                } else {
+                    card(ui, rest);
+                    ui.painter().text(rest.center(), Align2::CENTER_CENTER, "Escolha um grupo no trilho ou abra Mensagens.", regular(14.0), Z400);
+                    None
+                }
             };
-            let wide = rest.width() >= 900.0;
-            let rooms_w = 248.0;
-            let members_w = if wide { 240.0 } else { 0.0 };
-            let rooms = Rect::from_min_size(rest.min, vec2(rooms_w, rest.height()));
-            render_rooms_panel(ui, rooms, st, &gid, &avatars, banner_tex, current_room.as_deref(), &mut c);
-            let mid_right = if wide { rest.right() - members_w - 12.0 } else { rest.right() };
-            let mid = Rect::from_min_max(pos2(rooms.right() + 12.0, rest.top()), pos2(mid_right, rest.bottom()));
-            render_text_channel(ui, mid, st, &gid, &my_id, has_chat_adv, &avatars, &emojis, &images, &mut c);
-            if wide {
-                let mem = Rect::from_min_max(pos2(mid.right() + 12.0, rest.top()), rest.max);
-                render_members(ui, mem, st, &avatars, &my_id, &mut c);
+
+            if let Some(dm_r) = dm_area_rect {
+                #[cfg(feature = "mod_mensagens")]
+                crate::ui::dm_view::render_dm_two_column_shell(app, ui, ctx, dm_r);
+                #[cfg(not(feature = "mod_mensagens"))]
+                let _ = dm_r;
             }
         });
 
+    let Some(st) = app.groups_mod.as_mut() else { return };
     let rail_search_open = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("grp_rail_search_open"))).unwrap_or(false);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !st.show_create_group && !rail_search_open {
         c.close = true;
@@ -1123,6 +1459,7 @@ pub fn render_groups_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     // --- Efeitos ---
     if c.close {
         st.overlay_open = false;
+        st.show_dms = false;
         st.show_explore = false;
     }
     if let Some(cid) = c.open_channel.clone() {
@@ -1230,6 +1567,7 @@ pub fn render_groups_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     }
     let rail_clicks = Clicks {
         open_group: c.open_group.take(),
+        open_dms: c.open_dms,
         explore: c.explore,
         create: c.create,
         back_to_room: c.back_to_room,
@@ -1237,25 +1575,77 @@ pub fn render_groups_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         search_public_groups: c.search_public_groups.take(),
         ..Default::default()
     };
+    #[cfg(feature = "mod_mensagens")]
+    let is_dm_call = app
+        .dm_mod
+        .as_ref()
+        .is_some_and(|d| d.ongoing_dm_call.is_some());
+    #[cfg(not(feature = "mod_mensagens"))]
+    let is_dm_call = false;
     if apply_rail_clicks(st, rail_clicks, token.clone(), ctx) {
-        app.room_docked = false;
+        if is_dm_call {
+            st.open_messages();
+        } else {
+            app.room_docked = false;
+        }
     }
     let join_voice = c.join_voice.take();
     let profile = c.profile.take();
     let dm_user = c.dm_user.take();
+    let select_dm = c.select_dm.take();
     let show_settings = app.groups_mod.as_ref().is_some_and(|s| s.settings_open);
     if show_settings {
         render_group_settings_modal(app, ctx);
     }
-    if let Some((uid, dname)) = dm_user {
+    if let Some((uid, dname)) = select_dm {
         #[cfg(feature = "mod_mensagens")]
         if app.has_modification(crate::config::MOD_MENSAGENS) {
             let tok = app.config.account_token.clone();
-            let dm = app.dm_mod.get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
-            dm.open_dm_with(&uid, &dname, tok, ctx);
+            let dm = app
+                .dm_mod
+                .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+            dm.open = false;
+            dm.select_for_call(&uid, &dname, tok, ctx);
+            if let Some(st) = app.groups_mod.as_mut() {
+                st.open_messages();
+            }
         }
         #[cfg(not(feature = "mod_mensagens"))]
         let _ = (uid, dname);
+    }
+    if let Some((uid, dname)) = dm_user {
+        #[cfg(feature = "mod_mensagens")]
+        if app.has_modification(crate::config::MOD_MENSAGENS) {
+            app.open_dm_thread_route(&uid, &dname, ctx);
+        }
+        #[cfg(not(feature = "mod_mensagens"))]
+        let _ = (uid, dname);
+    }
+    if c.call_mic {
+        app.toggle_mic();
+    }
+    if c.call_deafen {
+        app.toggle_deafen();
+    }
+    if c.call_screen {
+        if !app.active_screen_slots.is_empty() {
+            app.stop_all_screen_shares();
+        } else {
+            if !is_dm_call {
+                app.room_docked = false;
+                if let Some(st) = app.groups_mod.as_mut() {
+                    st.overlay_open = false;
+                    st.show_dms = false;
+                }
+            }
+            app.open_share_picker();
+        }
+    }
+    if c.call_camera {
+        app.toggle_camera();
+    }
+    if c.call_hangup {
+        app.leave_room();
     }
     if let Some((handle, label)) = join_voice {
         if app.current_room.as_deref() == Some(handle.as_str()) {

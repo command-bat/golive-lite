@@ -28,6 +28,12 @@ enum ClaimStep {
     Done(u64),
 }
 
+pub struct GiftToast {
+    pub message: String,
+    pub is_received: bool,
+    pub created_at: Instant,
+}
+
 pub enum GiftDialog {
     Claim,
     Plan,
@@ -900,6 +906,8 @@ fn pix_step(ui: &mut egui::Ui, st: &mut GiftState, ch: &GiftCharge, plan: Option
                         ui.image((tex.id(), vec2(208.0, 208.0)));
                     });
                 });
+            } else if let Some(ref qr_url) = ch.qr_code_image_url {
+                ui.label(RichText::new(format!("QR Code disponível em: {qr_url}")).size(11.5).color(TEXT_MUTED));
             }
             centered(ui, RichText::new("Escaneie no app do seu banco").size(13.0).color(TEXT_SECONDARY));
             if let Some(ref code) = ch.qr_code {
@@ -926,5 +934,66 @@ fn pix_step(ui: &mut egui::Ui, st: &mut GiftState, ch: &GiftCharge, plan: Option
     if close_x(ui, top, false) {
         st.charge = None;
         st.qr = None;
+    }
+}
+
+pub fn render_gift_notifier(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    let Some(toast) = app.gift_toast.as_ref() else {
+        return;
+    };
+    if toast.created_at.elapsed() >= Duration::from_secs(12) {
+        app.gift_toast = None;
+        return;
+    }
+    ctx.request_repaint_after(Duration::from_secs(1));
+
+    let msg = toast.message.clone();
+    let is_received = toast.is_received;
+    let mut open_pro = false;
+    let mut dismiss = false;
+
+    egui::Area::new(egui::Id::new("golive_gift_notifier_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 62.0))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.5_f32, if is_received { EMERALD } else { BORDER_SUBTLE }))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(if is_received {
+                                    "Presente recebido!"
+                                } else {
+                                    "Presente resgatado!"
+                                })
+                                .size(13.0)
+                                .strong()
+                                .color(if is_received { EMERALD_BRIGHT } else { TEXT_PRIMARY }),
+                            );
+                            ui.label(RichText::new(msg).size(12.0).color(TEXT_SECONDARY));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Ver meu plano").clicked() {
+                                    open_pro = true;
+                                }
+                                if ui.small_button("Fechar").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+
+    if open_pro {
+        app.gift_toast = None;
+        app.open_pro_page(ctx);
+    } else if dismiss {
+        app.gift_toast = None;
     }
 }

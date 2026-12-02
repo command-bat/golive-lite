@@ -191,6 +191,28 @@ pub fn render(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     let mut account_rect: Option<Rect> = None;
     let mut toggled = false;
+    let mut call_back_clicked = false;
+    let mut call_mic_clicked = false;
+    let mut call_deafen_clicked = false;
+    let mut call_screen_clicked = false;
+    let mut call_cam_clicked = false;
+    let mut call_hangup_clicked = false;
+    let docked_call_name = if app.current_room.is_some() && app.room_docked {
+        app.current_room.as_deref().map(|r| {
+            app.call_dock_label.clone().unwrap_or_else(|| {
+                split_private_room_handle(r)
+                    .map(|(n, _)| n.to_string())
+                    .unwrap_or_else(|| r.to_string())
+            })
+        })
+    } else {
+        None
+    };
+    let mic_on = app.mic.state.enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let deafened = app.mixer.deafened.load(std::sync::atomic::Ordering::Relaxed);
+    let sharing = !app.active_screen_slots.is_empty();
+    let cam_on = app.camera_active;
+
     egui::TopBottomPanel::top("golive_home_header")
         .exact_height(56.0)
         .frame(egui::Frame::none().fill(PAGE).stroke(Stroke::NONE))
@@ -210,6 +232,93 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             }
             ui.add_space(4.0);
             ui.label(RichText::new("Go Live - Lite").size(16.0).semibold().color(Z50));
+
+            if let Some(ref call_lbl) = docked_call_name {
+                let btns_w = 5.0 * 36.0 + 4.0 * 4.0 + 16.0;
+                let g = ui.fonts(|f| f.layout_no_wrap(call_lbl.clone(), semibold(13.0), Z100));
+                let label_w = (g.size().x + 36.0).clamp(84.0, 160.0) + 6.0;
+                let pill_w = label_w + btns_w;
+                let pill_r = Rect::from_center_size(full.center(), vec2(pill_w, 38.0));
+                ui.painter().rect(pill_r, Rounding::same(10.0), Z900, Stroke::new(1.0_f32, Z800));
+                let mut bar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(pill_r.shrink2(vec2(8.0, 3.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                bar_ui.spacing_mut().item_spacing.x = 4.0;
+                let (r, resp) = bar_ui.allocate_exact_size(vec2(label_w - 6.0, 32.0), Sense::click());
+                if resp.hovered() {
+                    bar_ui.painter().rect_filled(r, Rounding::same(8.0), Z800);
+                }
+                let t = bar_ui.input(|i| i.time);
+                let pulse = 0.55 + 0.45 * ((t * std::f64::consts::PI).cos() as f32).abs();
+                bar_ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                bar_ui.painter().circle_filled(pos2(r.left() + 12.0, r.center().y), 4.0, EMERALD_500.gamma_multiply(pulse));
+                let mut job = egui::text::LayoutJob::simple_singleline(call_lbl.clone(), semibold(13.0), Z100);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 28.0).max(24.0));
+                let lg = bar_ui.fonts(|f| f.layout_job(job));
+                bar_ui.painter().galley(pos2(r.left() + 22.0, r.center().y - lg.size().y / 2.0), lg, Z100);
+                if resp.on_hover_text("Voltar para a chamada").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    call_back_clicked = true;
+                }
+                let red_fill = Color32::from_rgb(220, 38, 38);
+                let em_fill = Color32::from_rgb(5, 150, 105);
+                let hdr_call_btn = |ui: &mut egui::Ui,
+                                    tip: &str,
+                                    fill: Color32,
+                                    hover: Color32,
+                                    paint: &dyn Fn(&egui::Painter, egui::Pos2, Color32)| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
+                    ui.painter().rect_filled(r, Rounding::same(8.0), if resp.hovered() { hover } else { fill });
+                    paint(ui.painter(), r.center(), Color32::WHITE);
+                    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+                };
+                if hdr_call_btn(
+                    &mut bar_ui,
+                    if mic_on { "Desligar microfone" } else { "Ligar microfone" },
+                    if mic_on { Z800 } else { red_fill },
+                    if mic_on { Z700 } else { RED_500 },
+                    &|p, ctr, col| icons::paint_mic(p, ctr, 18.0, col, !mic_on),
+                ) {
+                    call_mic_clicked = true;
+                }
+                if hdr_call_btn(
+                    &mut bar_ui,
+                    if deafened { "Ativar áudio" } else { "Desativar áudio" },
+                    if deafened { red_fill } else { Z800 },
+                    if deafened { RED_500 } else { Z700 },
+                    &|p, ctr, col| icons::paint_headphones(p, ctr, 18.0, col, deafened),
+                ) {
+                    call_deafen_clicked = true;
+                }
+                if hdr_call_btn(
+                    &mut bar_ui,
+                    if sharing { "Parar compartilhamento" } else { "Compartilhar tela" },
+                    if sharing { em_fill } else { Z800 },
+                    if sharing { EMERALD_500 } else { Z700 },
+                    &|p, ctr, col| icons::paint_screen(p, ctr, 18.0, col),
+                ) {
+                    call_screen_clicked = true;
+                }
+                if hdr_call_btn(
+                    &mut bar_ui,
+                    if cam_on { "Desligar câmera" } else { "Ligar câmera" },
+                    if cam_on { em_fill } else { Z800 },
+                    if cam_on { EMERALD_500 } else { Z700 },
+                    &|p, ctr, col| icons::paint_camera(p, ctr, 18.0, col),
+                ) {
+                    call_cam_clicked = true;
+                }
+                if hdr_call_btn(
+                    &mut bar_ui,
+                    "Encerrar chamada",
+                    red_fill,
+                    RED_500,
+                    &|p, ctr, col| icons::paint_hangup(p, ctr, 16.0, col),
+                ) {
+                    call_hangup_clicked = true;
+                }
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -272,18 +381,19 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 crate::ui::top_banners::alerts_bell_button(app, ui, 32.0);
 
                 // `SECONDARY` do `SiteHeader`: Square Cloud, Pro, Temas, Bot para Discord ("App
-                // para PC" some dentro de um app, como no site). Pro e Temas so com as modificacoes.
-                // Mensagens e Amigos ficam no menu da conta, como no site.
+                // para PC" some dentro de um app, como no site). Oculta quando a chamada encaixada
+                // ocupa o centro do header para nao sobrepor os botões da ligacao.
+                let show_secondary_nav = docked_call_name.is_none();
                 let show_temas = app.has_modification(crate::config::MOD_TEMAS);
                 let show_loja = app.has_modification(crate::config::MOD_LOJA);
                 let (pro_label, pro_icon) = pro_offer(app);
 
                 let nav: [(&str, &str, NavIcon, bool); 5] = [
-                    ("Bot para Discord", "https://golive.nemtudo.me/discord-bot", NavIcon::Discord, true),
-                    ("Temas", "workshop", NavIcon::Palette, show_temas),
-                    ("Loja", "store", NavIcon::Shop, show_loja),
-                    (pro_label, "pro", pro_icon, true),
-                    ("Square Cloud", "https://go.nemtudo.me/square-link", NavIcon::Square, true),
+                    ("Bot para Discord", "https://golive.nemtudo.me/discord-bot", NavIcon::Discord, show_secondary_nav),
+                    ("Temas", "workshop", NavIcon::Palette, show_secondary_nav && show_temas),
+                    ("Loja", "store", NavIcon::Shop, show_secondary_nav && show_loja),
+                    (pro_label, "pro", pro_icon, show_secondary_nav),
+                    ("Square Cloud", "https://go.nemtudo.me/square-link", NavIcon::Square, show_secondary_nav),
                 ];
                 for (label, action, icon, visible) in nav {
                     if !visible {
@@ -342,6 +452,37 @@ fn render_header(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         if let Some(anchor) = account_rect {
             crate::ui::home_view::render_home_user_dropdown_pub(app, ctx, anchor, toggled);
         }
+    }
+    if call_back_clicked {
+        #[cfg(feature = "mod_mensagens")]
+        if app.dm_mod.as_ref().is_some_and(|d| d.ongoing_dm_call.is_some()) {
+            app.reopen_ongoing_dm_call(ctx);
+        } else {
+            app.room_docked = false;
+        }
+        #[cfg(not(feature = "mod_mensagens"))]
+        {
+            app.room_docked = false;
+        }
+    }
+    if call_mic_clicked {
+        app.toggle_mic();
+    }
+    if call_deafen_clicked {
+        app.toggle_deafen();
+    }
+    if call_screen_clicked {
+        if !app.active_screen_slots.is_empty() {
+            app.stop_all_screen_shares();
+        } else {
+            app.open_share_picker();
+        }
+    }
+    if call_cam_clicked {
+        app.toggle_camera();
+    }
+    if call_hangup_clicked {
+        app.leave_room();
     }
 }
 
@@ -476,6 +617,17 @@ fn render_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, w: f32) {
                         }
                     }
                 });
+            }
+            #[cfg(feature = "mod_telas_completas")]
+            if app.has_modification(crate::config::MOD_TELAS_COMPLETAS) {
+                ui.add_space(10.0);
+                if secondary(ui, inner, "Central Go Live (Todas as Telas)").clicked() {
+                    let tok = app.config.account_token.clone();
+                    let np = app.native_pages_mod.get_or_insert_with(|| {
+                        Box::new(crate::ui::native_pages_view::NativePagesState::new())
+                    });
+                    np.open_screen(crate::net::native_pages::NativeScreen::AccountHub, tok.as_deref(), ui.ctx());
+                }
             }
             ui.add_space(32.0); // mt-8
 

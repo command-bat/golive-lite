@@ -670,11 +670,8 @@ pub fn can_message(app: &crate::app::GoLiveLiteApp) -> bool {
 pub fn open_direct_message(app: &mut crate::app::GoLiveLiteApp, user_id: &str, name: &str) {
     #[cfg(feature = "mod_mensagens")]
     {
-        let tok = app.config.account_token.clone();
         let ctx = app.egui_ctx.clone();
-        app.dm_mod
-            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
-            .open_dm_with(user_id, name, tok, &ctx);
+        app.open_dm_thread_route(user_id, name, &ctx);
     }
     #[cfg(not(feature = "mod_mensagens"))]
     let _ = (app, user_id, name);

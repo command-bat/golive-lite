@@ -220,7 +220,14 @@ pub const fn is_mods_build() -> bool {
         feature = "mod_gravacao",
         feature = "mod_midia_sala",
         feature = "mod_controle_remoto",
-        feature = "mod_chat_avancado"
+        feature = "mod_chat_avancado",
+        feature = "mod_efeitos_camera",
+        feature = "mod_camera_celular",
+        feature = "mod_discord_rpc",
+        feature = "mod_modo_streamer",
+        feature = "mod_atalhos",
+        feature = "mod_efeitos_sonoros",
+        feature = "mod_telas_completas"
     ))
 }
 
@@ -408,7 +415,11 @@ fn perform_exe_download_and_stage(
     }
 
     if let Some(ref expected) = update.sha256 {
-        let actual = hasher.finalize_hex();
+        let actual: String = hasher
+            .finalize_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = std::fs::remove_file(&staged_exe);
             return Err("checksum SHA-256 da atualizacao nao confere".to_string());
@@ -455,10 +466,19 @@ fn spawn_windows_replace_script(cur_exe: PathBuf, staged_exe: PathBuf) -> Result
 }
 
 /// Implementacao minima e pura de SHA-256 (FIPS 180-4) sem dependencias externas.
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256State::new();
     h.update(data);
-    h.finalize_hex()
+    h.finalize_bytes()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
 }
 
 struct Sha256State {
@@ -499,7 +519,7 @@ impl Sha256State {
         }
     }
 
-    fn finalize_hex(mut self) -> String {
+    fn finalize_bytes(mut self) -> [u8; 32] {
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
         if self.block_len > 56 {
@@ -517,9 +537,9 @@ impl Sha256State {
         let blk = self.block;
         self.compress(&blk);
 
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{:08x}", word));
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         out
     }
@@ -865,18 +885,38 @@ pub fn builtin_mod_catalog_fallback() -> Vec<RemoteModCatalogItem> {
         .collect()
 }
 
-fn parse_mod_catalog_json(raw: &str) -> Option<Vec<RemoteModCatalogItem>> {
+fn parse_mod_catalog_json(raw: &str) -> Option<(Vec<RemoteModCatalogItem>, Vec<String>)> {
     #[derive(Deserialize)]
     struct Wrap {
         modifications: Vec<RemoteModCatalogItem>,
     }
     let parsed: Wrap = serde_json::from_str(raw).ok()?;
+    let disabled: Vec<String> = parsed
+        .modifications
+        .iter()
+        .filter(|m| m.status == "disabled")
+        .map(|m| m.id.trim().to_string())
+        .collect();
     let filtered: Vec<RemoteModCatalogItem> = parsed
         .modifications
         .into_iter()
         .filter(|m| m.status != "disabled" && !m.id.trim().is_empty())
         .collect();
-    (!filtered.is_empty()).then_some(filtered)
+    (!filtered.is_empty()).then_some((filtered, disabled))
+}
+
+fn merge_builtin_into_catalog(
+    mut mods: Vec<RemoteModCatalogItem>,
+    disabled_ids: &[String],
+) -> Vec<RemoteModCatalogItem> {
+    for item in builtin_mod_catalog_fallback() {
+        if !disabled_ids.iter().any(|d| d == &item.id)
+            && !mods.iter().any(|m| m.id == item.id)
+        {
+            mods.push(item);
+        }
+    }
+    mods
 }
 
 /// Busca o catalogo de modificacoes na API (`/lite/modifications`) e, se falhar, no GitHub Releases.
@@ -888,8 +928,8 @@ pub fn fetch_modifications_catalog(http_base: &str) -> Vec<RemoteModCatalogItem>
     let api_url = format!("{}/lite/modifications", base);
     if is_safe_http_url(&api_url) {
         if let Some(txt) = fetch_small_text(&agent, &api_url) {
-            if let Some(mods) = parse_mod_catalog_json(&txt) {
-                return mods;
+            if let Some((mods, disabled)) = parse_mod_catalog_json(&txt) {
+                return merge_builtin_into_catalog(mods, &disabled);
             }
         }
     }
@@ -898,8 +938,8 @@ pub fn fetch_modifications_catalog(http_base: &str) -> Vec<RemoteModCatalogItem>
         GITHUB_REPO.trim().trim_matches('/')
     );
     if let Some(txt) = fetch_small_text(&agent, &gh_url) {
-        if let Some(mods) = parse_mod_catalog_json(&txt) {
-            return mods;
+        if let Some((mods, disabled)) = parse_mod_catalog_json(&txt) {
+            return merge_builtin_into_catalog(mods, &disabled);
         }
     }
     builtin_mod_catalog_fallback()

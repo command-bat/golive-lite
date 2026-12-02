@@ -75,6 +75,12 @@ pub struct DmCallState {
     pub allow_from: Option<String>,
     pub show_settings: bool,
     pub active_call: Option<CallSession>,
+    /// Chamada 1:1 atualmente conectada na sala DM (`(room_handle, peer_id, peer_name)`),
+    /// preservada mesmo após `active_call` (popup de toque) ser limpo ao atender.
+    pub ongoing_dm_call: Option<(String, String, String)>,
+    /// Permite renderizar o layout de 2 colunas completo direto no `dm_view` quando `mod_grupos`
+    /// não estiver ativo (ou ao expandir manualmente).
+    pub fullscreen_open: bool,
     pub last_ring_chime: Option<Instant>,
     pub calls_synced: bool,
     pub decline_note: String,
@@ -123,6 +129,8 @@ impl DmCallState {
             allow_from: None,
             show_settings: false,
             active_call: None,
+            ongoing_dm_call: None,
+            fullscreen_open: false,
             last_ring_chime: None,
             calls_synced: false,
             decline_note: String::new(),
@@ -172,6 +180,24 @@ impl DmCallState {
             spawn_load_threads(tok.clone(), self.tx.clone(), ctx.clone());
             spawn_load_dm_settings(tok.clone(), self.tx.clone(), ctx.clone());
             spawn_load_messages(user_id.to_string(), tok, self.tx.clone(), ctx.clone());
+        }
+    }
+
+    /// Seleciona a conversa para chamada 1:1 no layout embutido sem forçar o modal compacto.
+    pub fn select_for_call(
+        &mut self,
+        user_id: &str,
+        name: &str,
+        token: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        let changed = self.active_user_id.as_deref() != Some(user_id);
+        self.select(user_id, name);
+        if changed || !self.messages_loaded {
+            if let Some(tok) = token {
+                spawn_load_threads(tok.clone(), self.tx.clone(), ctx.clone());
+                spawn_load_messages(user_id.to_string(), tok, self.tx.clone(), ctx.clone());
+            }
         }
     }
 
@@ -225,7 +251,7 @@ impl DmCallState {
         ev: Value,
         token: Option<String>,
         ctx: &egui::Context,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>, Option<String>)> {
         let kind = ev.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "dm-typing" => {
@@ -345,8 +371,30 @@ impl DmCallState {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| self.active_call.as_ref().map(|a| a.room_name.clone()));
+                let pid = ev
+                    .get("peerId")
+                    .or_else(|| ev.get("toUserId"))
+                    .or_else(|| ev.get("userId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.active_call.as_ref().map(|a| a.peer_id.clone()))
+                    .or_else(|| self.active_user_id.clone());
+                let pname = ev
+                    .get("peerName")
+                    .or_else(|| ev.get("displayName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.active_call.as_ref().map(|a| a.peer_name.clone()))
+                    .or_else(|| self.active_peer_name.clone());
                 self.active_call = None;
-                room.filter(|r| !r.is_empty())
+                room.filter(|r| !r.is_empty()).map(|rn| {
+                    self.ongoing_dm_call = Some((
+                        rn.clone(),
+                        pid.clone().unwrap_or_default(),
+                        pname.clone().unwrap_or_default(),
+                    ));
+                    (rn, pid, pname)
+                })
             }
             // Um so evento para o fim, com `reason`: declined | cancelled | timeout | busy | failed.
             "call-ended" => {
@@ -360,6 +408,14 @@ impl DmCallState {
                     ("busy", _) => "Ocupado em outra chamada.".to_string(),
                     _ => "A chamada não foi completada.".to_string(),
                 });
+                let ended_room = ev.get("roomHandle").and_then(Value::as_str);
+                if self
+                    .ongoing_dm_call
+                    .as_ref()
+                    .is_some_and(|(r, _, _)| ended_room.is_some_and(|er| er == r))
+                {
+                    self.ongoing_dm_call = None;
+                }
                 self.active_call = None;
                 None
             }
@@ -367,7 +423,11 @@ impl DmCallState {
         }
     }
 
-    pub fn drain_events(&mut self, token: Option<String>, ctx: &egui::Context) -> Option<String> {
+    pub fn drain_events(
+        &mut self,
+        token: Option<String>,
+        ctx: &egui::Context,
+    ) -> Option<(String, Option<String>, Option<String>)> {
         let mut join_room = None;
         while let Ok(ev) = self.rx.try_recv() {
             self.loading = false;
@@ -494,9 +554,24 @@ impl DmCallState {
                 DmEvent::CallUpdated(Ok((action, room))) => {
                     if action == "accept" {
                         let r = room.or_else(|| self.active_call.as_ref().map(|a| a.room_name.clone()));
+                        let pid = self
+                            .active_call
+                            .as_ref()
+                            .map(|a| a.peer_id.clone())
+                            .or_else(|| self.active_user_id.clone());
+                        let pname = self
+                            .active_call
+                            .as_ref()
+                            .map(|a| a.peer_name.clone())
+                            .or_else(|| self.active_peer_name.clone());
                         self.active_call = None;
                         if let Some(rn) = r.filter(|x| !x.is_empty()) {
-                            join_room = Some(rn);
+                            self.ongoing_dm_call = Some((
+                                rn.clone(),
+                                pid.clone().unwrap_or_default(),
+                                pname.clone().unwrap_or_default(),
+                            ));
+                            join_room = Some((rn, pid, pname));
                         }
                     } else {
                         self.active_call = None;
@@ -641,6 +716,22 @@ fn header_button(ui: &mut egui::Ui, rect: Rect, key: &'static str, paths: &[&str
     resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+fn header_custom_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_salt: &'static str,
+    tip: &str,
+    paint: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let resp = ui.interact(rect, ui.id().with(("dm_hdr_c", id_salt, rect.min.x as i32)), Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.painter().circle_filled(rect.center(), rect.width() / 2.0, Z900);
+    }
+    paint(ui.painter(), rect.center(), if hov { Z100 } else { Z500 });
+    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 /// `UserAvatar`: foto redonda, ou a inicial num circulo quando a foto ainda nao chegou.
 fn paint_avatar(p: &egui::Painter, rect: Rect, tex: Option<egui::TextureId>, name: &str) {
     if let Some(t) = tex {
@@ -684,6 +775,16 @@ struct Intent {
     toggle_settings: bool,
     open_view_once: Option<(String, String, bool)>,
     open_lightbox: Option<String>,
+    expand_fullscreen: bool,
+    collapse_compact: bool,
+    join_call_room: Option<(String, String, String)>,
+    leave_call: bool,
+    toggle_mic: bool,
+    toggle_deafen: bool,
+    toggle_screen: bool,
+    toggle_cam: bool,
+    focus_call_stage: bool,
+    call_action: Option<(String, &'static str)>,
 }
 
 fn guess_mime_simple(path: &std::path::Path) -> &'static str {
@@ -721,19 +822,161 @@ fn first_http_url(text: &str) -> Option<String> {
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
+fn find_ongoing_call_room(st: &DmCallState, peer_id: &str) -> Option<String> {
+    if let Some(last_call_msg) = st
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.kind.as_deref() == Some("call"))
+    {
+        return last_call_msg.call.as_ref().and_then(|c| {
+            if c.state == "ongoing" && !c.room_handle.is_empty() {
+                Some(c.room_handle.clone())
+            } else {
+                None
+            }
+        });
+    }
+    st.threads
+        .iter()
+        .find(|t| t.user_id == peer_id)
+        .and_then(|t| t.active_call_room.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dm_call_banner(
+    ui: &mut egui::Ui,
+    container_rect: Rect,
+    top_y: f32,
+    avatar: Option<egui::TextureId>,
+    peer_id: &str,
+    peer_name: &str,
+    matching_call: Option<&CallSession>,
+    ongoing_room: Option<&str>,
+    it: &mut Intent,
+) -> f32 {
+    if matching_call.is_none() && ongoing_room.is_none() {
+        return top_y;
+    }
+    let banner_h = 54.0;
+    let brect = Rect::from_min_size(
+        pos2(container_rect.left() + 12.0, top_y + 8.0),
+        vec2((container_rect.width() - 24.0).max(120.0), banner_h),
+    );
+    ui.painter().rect(
+        brect,
+        Rounding::same(12.0),
+        Color32::from_rgb(10, 38, 28),
+        Stroke::new(1.0_f32, EMERALD_500),
+    );
+    let bav = Rect::from_min_size(
+        pos2(brect.left() + 10.0, brect.center().y - 16.0),
+        vec2(32.0, 32.0),
+    );
+    paint_avatar(ui.painter(), bav, avatar, peer_name);
+    ui.painter().text(
+        pos2(bav.right() + 10.0, brect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        peer_name,
+        semibold(13.0),
+        Z50,
+    );
+    let status_lbl = if let Some(call) = matching_call {
+        if call.incoming && call.status == "ringing" {
+            "Chamada recebida tocando..."
+        } else {
+            "Chamada em andamento"
+        }
+    } else {
+        "Chamada em andamento"
+    };
+    ui.painter().text(
+        pos2(bav.right() + 10.0, brect.center().y + 8.0),
+        Align2::LEFT_CENTER,
+        status_lbl,
+        regular(11.5),
+        EMERALD_400,
+    );
+    let mut bui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(brect.shrink2(vec2(10.0, 8.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    bui.spacing_mut().item_spacing.x = 6.0;
+    if let Some(call) = matching_call.filter(|c| c.incoming && c.status == "ringing") {
+        if bui
+            .add(
+                egui::Button::new(RichText::new("Recusar").size(12.0).color(Color32::WHITE))
+                    .fill(Color32::from_rgb(185, 28, 28))
+                    .rounding(Rounding::same(8.0)),
+            )
+            .clicked()
+        {
+            it.call_action = Some((call.call_id.clone(), "decline"));
+        }
+        if bui
+            .add(
+                egui::Button::new(RichText::new("Atender").size(12.0).semibold().color(Color32::WHITE))
+                    .fill(EMERALD_500)
+                    .rounding(Rounding::same(8.0)),
+            )
+            .clicked()
+        {
+            it.call_action = Some((call.call_id.clone(), "accept"));
+        }
+    } else if let Some(room) = matching_call
+        .map(|c| c.room_name.as_str())
+        .filter(|r| !r.is_empty())
+        .or(ongoing_room)
+    {
+        if bui
+            .add(
+                egui::Button::new(RichText::new("Entrar").size(12.5).semibold().color(Color32::WHITE))
+                    .fill(EMERALD_500)
+                    .rounding(Rounding::same(8.0)),
+            )
+            .clicked()
+        {
+            it.join_call_room = Some((room.to_string(), peer_id.to_string(), peer_name.to_string()));
+        }
+    }
+    brect.bottom() + 4.0
+}
+
 pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     if !app.has_modification(crate::config::MOD_MENSAGENS) {
         return;
     }
     let token = app.config.account_token.clone();
-    let mut join_call_room: Option<String> = None;
-    if let Some(ref mut st) = app.dm_mod {
-        join_call_room = st.drain_events(token.clone(), ctx);
+    let join_call_info: Option<(String, Option<String>, Option<String>)> = app
+        .dm_mod
+        .as_mut()
+        .and_then(|st| st.drain_events(token.clone(), ctx));
+    if let Some((room, pid, pname)) = join_call_info {
+        app.join_dm_call_in_groups(&room, pid.as_deref(), pname.as_deref(), ctx);
     }
-    if let Some(room) = join_call_room {
-        app.join_room_by_handle(&room);
+    #[cfg(feature = "mod_grupos")]
+    if app.has_modification(crate::config::MOD_GRUPOS)
+        && app
+            .groups_mod
+            .as_ref()
+            .is_some_and(|g| g.overlay_open && g.show_dms)
+    {
+        return;
     }
     if !app.dm_mod.as_ref().is_some_and(|s| s.open) {
+        return;
+    }
+    if app.dm_mod.as_ref().is_some_and(|s| s.fullscreen_open) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("golive_dm_fullscreen_page"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (full, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(full, Rounding::ZERO, Color32::from_rgb(13, 17, 23));
+                render_dm_two_column_shell(app, ui, ctx, full.shrink(12.0));
+            });
         return;
     }
 
@@ -744,68 +987,9 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     #[cfg(not(feature = "mod_chat_avancado"))]
     let has_chat_adv = false;
     let self_wm = app.effective_name().to_string();
+    let current_room = app.current_room.clone();
 
-    // Fotos + imagens embutidas nas mensagens/previews: carregadas antes do borrow mutavel em `st`.
-    let mut avatars: HashMap<String, egui::TextureId> = HashMap::new();
-    let mut msg_images: HashMap<String, (egui::TextureId, egui::Vec2)> = HashMap::new();
-    let (wanted_av, wanted_imgs, pending_previews) = app
-        .dm_mod
-        .as_ref()
-        .map(|st| {
-            let mut avs: Vec<(String, Option<String>)> =
-                st.threads.iter().map(|t| (t.user_id.clone(), t.avatar_url.clone())).collect();
-            if let Some(uid) = st.active_user_id.clone() {
-                avs.push((uid, st.active_peer_avatar.clone()));
-            }
-            let mut imgs: Vec<String> = Vec::new();
-            let mut prev_urls: Vec<String> = Vec::new();
-            for m in &st.messages {
-                for u in &m.images {
-                    imgs.push(u.clone());
-                }
-                for a in &m.attachments {
-                    if !a.view_once && a.mime.starts_with("image/") && !a.url.is_empty() {
-                        imgs.push(a.url.clone());
-                    }
-                }
-                if let Some(ref u) = m.url {
-                    imgs.push(u.clone());
-                }
-                if let Some(u) = first_http_url(&m.body) {
-                    if !st.link_previews_requested.contains(&u) && !st.link_previews.contains_key(&u) {
-                        prev_urls.push(u);
-                    } else if let Some(Some(pv)) = st.link_previews.get(&u) {
-                        if let Some(ref pi) = pv.image {
-                            imgs.push(pi.clone());
-                        }
-                    }
-                }
-            }
-            for u in &st.pending_images {
-                imgs.push(u.clone());
-            }
-            (avs, imgs, prev_urls)
-        })
-        .unwrap_or_default();
-    for (uid, url) in wanted_av {
-        if let Some(t) = app.resolve_and_load_avatar(url.as_deref()) {
-            avatars.insert(uid, t);
-        }
-    }
-    for url in wanted_imgs {
-        if !msg_images.contains_key(&url) {
-            if let Some((tid, sz)) = app.resolve_image_sized(&url, 320) {
-                msg_images.insert(url, (tid, sz));
-            }
-        }
-    }
-    if let (Some(tok), Some(st)) = (token.clone(), app.dm_mod.as_mut()) {
-        for u in pending_previews.into_iter().take(4) {
-            if st.link_previews_requested.insert(u.clone()) {
-                spawn_dm_link_preview(u, tok.clone(), st.tx.clone(), ctx.clone());
-            }
-        }
-    }
+    let (avatars, msg_images) = preload_dm_assets(app, &token, ctx);
 
     let Some(st) = app.dm_mod.as_mut() else { return };
     if let Some(until) = st.peer_typing_until {
@@ -863,6 +1047,12 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             let close_r = place(&mut right);
             if header_button(&mut ui, close_r, "md_close", svg_icon::MD_CLOSE, "Fechar") {
                 it.close = true;
+            }
+            let exp_r = place(&mut right);
+            if header_custom_button(&mut ui, exp_r, "dm_expand", "Abrir em tela cheia (2 colunas)", |p, ctr, col| {
+                crate::ui::icons::paint_fullscreen(p, ctr, 16.0, col, false);
+            }) {
+                it.expand_fullscreen = true;
             }
             let in_thread = st.active_user_id.is_some();
             let peer_name = st.active_peer_name.clone().unwrap_or_default();
@@ -932,7 +1122,40 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 ui.painter().text(pos2(left + 4.0, cy), Align2::LEFT_CENTER, "Mensagens", semibold(16.0), Z50);
             }
 
-            let body = Rect::from_min_max(pos2(rect.left(), hdr.bottom()), rect.max);
+            let mut body_top = hdr.bottom();
+            if in_thread {
+                let uid = st.active_user_id.clone().unwrap_or_default();
+                let matching_call = st
+                    .active_call
+                    .as_ref()
+                    .filter(|c| c.peer_id == uid)
+                    .cloned();
+                let ongoing_msg_room = find_ongoing_call_room(st, &uid);
+                let in_this_call = st
+                    .ongoing_dm_call
+                    .as_ref()
+                    .is_some_and(|(rn, pid, _)| {
+                        current_room.as_deref() == Some(rn.as_str())
+                            && (pid == &uid || pid.is_empty())
+                    })
+                    || matching_call
+                        .as_ref()
+                        .is_some_and(|c| current_room.as_deref() == Some(c.room_name.as_str()));
+                if !in_this_call {
+                    body_top = render_dm_call_banner(
+                        &mut ui,
+                        rect,
+                        body_top,
+                        avatars.get(&uid).copied(),
+                        &uid,
+                        &peer_name,
+                        matching_call.as_ref(),
+                        ongoing_msg_room.as_deref(),
+                        &mut it,
+                    );
+                }
+            }
+            let body = Rect::from_min_max(pos2(rect.left(), body_top), rect.max);
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             if !logged_in {
                 body_ui.add_space(48.0);
@@ -946,7 +1169,646 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             }
         });
 
-    // Configuracoes: `w-72 rounded-xl border bg-zinc-950 p-2 shadow-2xl`, abaixo do botao.
+    render_dm_settings_popup(st, settings_anchor, &mut it, ctx);
+    if !st.show_settings && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && st.editing_msg_id.is_none() {
+        if st.active_user_id.is_some() {
+            it.back = true;
+        } else {
+            it.close = true;
+        }
+    }
+    apply_dm_intent_state(st, &mut it, &token, has_chat_adv, ctx);
+    apply_dm_intent_app(app, it, &self_wm, ctx);
+}
+
+/// Tela de `/groups/messages/`: duas colunas (lista à esquerda + conversa/chamada 1:1 à direita)
+/// integrada ao shell de Grupos & Páginas.
+pub fn render_dm_two_column_shell(
+    app: &mut GoLiveLiteApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    rect: Rect,
+) {
+    let token = app.config.account_token.clone();
+    let join_call_info: Option<(String, Option<String>, Option<String>)> = {
+        let dm = app.dm_mod.get_or_insert_with(|| Box::new(DmCallState::new()));
+        if !dm.threads_loaded {
+            if let Some(tok) = token.clone() {
+                dm.sync_on_login(tok.clone(), ctx);
+                crate::net::dm::spawn_load_dm_settings(tok, dm.tx.clone(), ctx.clone());
+            }
+        }
+        dm.drain_events(token.clone(), ctx)
+    };
+    if let Some((room, pid, pname)) = join_call_info {
+        app.join_dm_call_in_groups(&room, pid.as_deref(), pname.as_deref(), ctx);
+    }
+
+    let self_uid = app.self_user_id.clone().unwrap_or_default();
+    let self_name = app.effective_name().to_string();
+    let self_av_url = app.effective_self_avatar_url().map(str::to_string);
+    let self_avatar = app.resolve_and_load_avatar(self_av_url.as_deref());
+    let logged_in = token.is_some() && app.logged_account.is_some();
+    #[cfg(feature = "mod_chat_avancado")]
+    let has_chat_adv = app.has_modification(crate::config::MOD_CHAT_AVANCADO);
+    #[cfg(not(feature = "mod_chat_avancado"))]
+    let has_chat_adv = false;
+    let self_wm = self_name.clone();
+    let current_room = app.current_room.clone();
+    let mic_on = app.mic.state.enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let deafened = app.mixer.deafened.load(std::sync::atomic::Ordering::Relaxed);
+    let sharing = !app.active_screen_slots.is_empty();
+    let cam_on = app.camera_active;
+
+    let active_peer_id_snap = app.dm_mod.as_ref().and_then(|d| d.active_user_id.clone());
+    let peer_room_state: Option<(bool, bool, bool)> = if current_room.is_some() {
+        let matched = active_peer_id_snap
+            .as_deref()
+            .and_then(|uid| {
+                app.peers
+                    .iter()
+                    .find(|p| p.user_id.as_deref() == Some(uid) || p.id == uid)
+            })
+            .or_else(|| app.peers.first());
+        matched.map(|p| (p.mic, p.mics_muted, p.app.unwrap_or(false)))
+    } else {
+        None
+    };
+
+    let stage_videos: Vec<(String, egui::TextureId, egui::Vec2)> = if current_room.is_some() {
+        app.collect_media_tiles()
+            .into_iter()
+            .filter_map(|t| {
+                app.texture_pool
+                    .get(&t.texture_key)
+                    .map(|tex| (t.title, tex.id(), tex.size_vec2()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let (avatars, msg_images) = preload_dm_assets(app, &token, ctx);
+
+    let Some(st) = app.dm_mod.as_mut() else { return };
+    if let Some(until) = st.peer_typing_until {
+        if Instant::now() >= until {
+            st.peer_typing_until = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    let mut it = Intent::default();
+    let off = local_offset_ms();
+    let now = now_ms();
+    let mut settings_anchor: Option<Rect> = None;
+
+    let left_w = (rect.width() * 0.29).clamp(246.0, 290.0);
+    let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
+    let right_rect = Rect::from_min_max(pos2(left_rect.right() + 12.0, rect.top()), rect.max);
+
+    // --- Coluna esquerda: lista de mensagens (`/groups/messages/`) ---
+    ui.painter().rect(
+        left_rect,
+        Rounding::same(14.0),
+        Z950,
+        Stroke::new(1.0_f32, Z800),
+    );
+    {
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+        lui.set_clip_rect(left_rect.shrink(1.0));
+
+        let lhdr = Rect::from_min_size(left_rect.min, vec2(left_rect.width(), 50.0));
+        lui.painter().hline(lhdr.x_range(), lhdr.bottom() - 0.5, Stroke::new(1.0_f32, Z800));
+        lui.painter().text(
+            pos2(lhdr.left() + 14.0, lhdr.center().y),
+            Align2::LEFT_CENTER,
+            "Mensagens",
+            semibold(15.5),
+            Z50,
+        );
+        if st.total_unread > 0 {
+            let lbl = if st.total_unread > 99 { "99+".to_string() } else { st.total_unread.to_string() };
+            let g = lui.painter().layout_no_wrap(lbl, semibold(10.5), Color32::WHITE);
+            let bw = (g.size().x + 12.0).max(20.0);
+            let br = Rect::from_center_size(pos2(lhdr.left() + 112.0, lhdr.center().y), vec2(bw, 18.0));
+            lui.painter().rect_filled(br, Rounding::same(9.0), EMERALD_500);
+            lui.painter().galley(br.center() - g.size() / 2.0, g, Color32::WHITE);
+        }
+        let mut lx = lhdr.right() - 24.0;
+        if st.fullscreen_open {
+            let fs_close_r = Rect::from_center_size(pos2(lx, lhdr.center().y), vec2(30.0, 30.0));
+            if header_button(&mut lui, fs_close_r, "md_close", svg_icon::MD_CLOSE, "Fechar mensagens") {
+                it.close = true;
+            }
+            lx -= 34.0;
+        }
+        if logged_in {
+            let set_r = Rect::from_center_size(pos2(lx, lhdr.center().y), vec2(30.0, 30.0));
+            settings_anchor = Some(set_r);
+            if header_button(&mut lui, set_r, "md_settings", svg_icon::MD_SETTINGS, "Configurações das mensagens") {
+                it.toggle_settings = true;
+            }
+            lx -= 34.0;
+        }
+        let compact_r = Rect::from_center_size(pos2(lx, lhdr.center().y), vec2(30.0, 30.0));
+        if header_custom_button(&mut lui, compact_r, "dm2c_compact_l", "Voltar ao modal compacto", |p, ctr, col| {
+            crate::ui::icons::paint_fullscreen(p, ctr, 15.0, col, true);
+        }) {
+            it.collapse_compact = true;
+        }
+
+        let footer_h = 34.0;
+        let lfoot = Rect::from_min_max(
+            pos2(left_rect.left(), left_rect.bottom() - footer_h),
+            left_rect.max,
+        );
+        lui.painter().hline(lfoot.x_range(), lfoot.top(), Stroke::new(1.0_f32, Z800));
+        lui.painter().circle_filled(pos2(lfoot.left() + 16.0, lfoot.center().y), 4.0, EMERALD_500);
+        lui.painter().text(
+            pos2(lfoot.left() + 26.0, lfoot.center().y),
+            Align2::LEFT_CENTER,
+            format!("{} conversas", st.threads.len()),
+            regular(11.5),
+            Z400,
+        );
+
+        let lbody = Rect::from_min_max(pos2(left_rect.left(), lhdr.bottom()), pos2(left_rect.right(), lfoot.top()));
+        let mut lbody_ui = lui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(lbody)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        if !logged_in {
+            lbody_ui.add_space(32.0);
+            lbody_ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Entre na sua conta.").size(13.0).color(Z400));
+            });
+        } else {
+            render_list(&mut lbody_ui, st, &avatars, &self_uid, off, now, &mut it);
+        }
+    }
+
+    // --- Coluna direita: conversa ativa + barra/banner de chamada 1:1 ---
+    ui.painter().rect(
+        right_rect,
+        Rounding::same(14.0),
+        Z950,
+        Stroke::new(1.0_f32, Z800),
+    );
+    {
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+        rui.set_clip_rect(right_rect.shrink(1.0));
+
+        if !logged_in {
+            rui.painter().text(
+                right_rect.center(),
+                Align2::CENTER_CENTER,
+                "Entre na sua conta para usar as mensagens diretas.",
+                regular(14.0),
+                Z400,
+            );
+        } else if let Some(peer_id) = st.active_user_id.clone() {
+            let peer_name = st.active_peer_name.clone().unwrap_or_default();
+            let rhdr = Rect::from_min_size(right_rect.min, vec2(right_rect.width(), 54.0));
+            rui.painter().hline(rhdr.x_range(), rhdr.bottom() - 0.5, Stroke::new(1.0_f32, Z800));
+
+            let btn = 32.0;
+            let cy = rhdr.center().y;
+            let mut right_x = rhdr.right() - 12.0;
+            let mut place_r = || {
+                let r = Rect::from_center_size(pos2(right_x - btn / 2.0, cy), vec2(btn, btn));
+                right_x -= btn + 6.0;
+                r
+            };
+            let close_r = place_r();
+            if header_button(&mut rui, close_r, "md_close", svg_icon::MD_CLOSE, "Fechar conversa") {
+                it.back = true;
+            }
+            let compact_r = place_r();
+            if header_custom_button(&mut rui, compact_r, "dm2c_compact_r", "Voltar ao modal compacto", |p, ctr, col| {
+                crate::ui::icons::paint_fullscreen(p, ctr, 15.0, col, true);
+            }) {
+                it.collapse_compact = true;
+            }
+
+            let matching_call = st
+                .active_call
+                .as_ref()
+                .filter(|c| c.peer_id == peer_id)
+                .cloned();
+            let ongoing_msg_room = find_ongoing_call_room(st, &peer_id);
+            let ongoing_match = st.ongoing_dm_call.as_ref().is_some_and(|(rn, pid, _)| {
+                current_room.as_deref() == Some(rn.as_str())
+                    && (pid == &peer_id || pid.is_empty() || peer_room_state.is_some())
+            });
+            let in_this_call = ongoing_match
+                || matching_call
+                    .as_ref()
+                    .is_some_and(|c| current_room.as_deref() == Some(c.room_name.as_str()))
+                || ongoing_msg_room
+                    .as_deref()
+                    .is_some_and(|r| current_room.as_deref() == Some(r))
+                || current_room
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("dm-") && r.contains(&peer_id));
+
+            if !in_this_call {
+                let call_r = place_r();
+                let cresp = rui.interact(call_r, rui.id().with("dm2c_call"), Sense::click());
+                if cresp.hovered() {
+                    rui.painter().circle_filled(
+                        call_r.center(),
+                        btn / 2.0,
+                        Color32::from_rgba_unmultiplied(2, 44, 34, 102),
+                    );
+                }
+                svg_icon::paint(rui.painter(), "md_call", svg_icon::MD_CALL, call_r.center(), 20.0, EMERALD_400);
+                if cresp
+                    .on_hover_text(format!("Iniciar chamada 1:1 com {peer_name}"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    it.call = Some((peer_id.clone(), peer_name.clone()));
+                }
+            }
+
+            let pins_r = place_r();
+            if header_button(&mut rui, pins_r, "md_push_pin", svg_icon::MD_PUSH_PIN, "Mensagens fixadas") {
+                it.toggle_pins = true;
+            }
+
+            let av = Rect::from_min_size(pos2(rhdr.left() + 14.0, cy - 17.0), vec2(34.0, 34.0));
+            paint_avatar(rui.painter(), av, avatars.get(&peer_id).copied(), &peer_name);
+            let name_w = (right_x - (av.right() + 10.0)).max(40.0);
+            let g = truncated(&rui, &peer_name, semibold(14.5), Z50, name_w);
+            let typing_now = st.peer_typing_until.is_some_and(|u| u > Instant::now());
+            let peer_in_call = peer_room_state.is_some();
+            let (sub, sub_col) = if in_this_call {
+                (
+                    if peer_in_call {
+                        "Em chamada 1:1 com você"
+                    } else {
+                        "Em chamada 1:1"
+                    }
+                    .to_string(),
+                    EMERALD_400,
+                )
+            } else if typing_now {
+                ("digitando...".to_string(), EMERALD_400)
+            } else if st.active_peer_username.is_empty() {
+                ("Online".to_string(), Z400)
+            } else {
+                (format!("@{}", st.active_peer_username), Z400)
+            };
+            let g2 = truncated(&rui, &sub, regular(11.0), sub_col, name_w);
+            let tx = av.right() + 10.0;
+            let top = cy - (g.size().y + g2.size().y) / 2.0;
+            let name_rect = Rect::from_min_size(pos2(tx, top), g.size());
+            rui.painter().galley(name_rect.min, g, Z50);
+            rui.painter().galley(pos2(tx, top + name_rect.height()), g2, sub_col);
+            let who = av.union(name_rect);
+            if rui
+                .interact(who, rui.id().with("dm2c_who"), Sense::click())
+                .on_hover_text("Ver perfil")
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                it.profile = Some(peer_id.clone());
+            }
+
+            let mut body_top = rhdr.bottom();
+            if in_this_call {
+                let stage_h = ((right_rect.bottom() - body_top) * 0.52).clamp(190.0, 360.0);
+                let stage_rect = Rect::from_min_size(
+                    pos2(right_rect.left() + 12.0, body_top + 8.0),
+                    vec2((right_rect.width() - 24.0).max(160.0), stage_h),
+                );
+                rui.painter().rect(
+                    stage_rect,
+                    Rounding::same(12.0),
+                    Color32::from_rgb(20, 24, 31),
+                    Stroke::new(1.0_f32, Z800),
+                );
+                let controls_h = 44.0;
+                let media_rect = Rect::from_min_max(
+                    stage_rect.min,
+                    pos2(stage_rect.right(), (stage_rect.bottom() - controls_h - 6.0).max(stage_rect.top() + 80.0)),
+                );
+                if !stage_videos.is_empty() {
+                    let count = stage_videos.len().min(2);
+                    let inner = media_rect.shrink(10.0);
+                    let gap = if count > 1 { 10.0 } else { 0.0 };
+                    let cell_w = ((inner.width() - gap) / count as f32).max(80.0);
+                    for (idx, (title, tex_id, tsz)) in stage_videos.iter().take(2).enumerate() {
+                        let cell = Rect::from_min_size(
+                            pos2(inner.left() + idx as f32 * (cell_w + gap), inner.top()),
+                            vec2(cell_w, inner.height()),
+                        );
+                        rui.painter().rect_filled(cell, Rounding::same(8.0), Color32::from_rgb(12, 15, 20));
+                        let sz = tsz.max(vec2(1.0, 1.0));
+                        let scale = (cell.width() / sz.x).min(cell.height() / sz.y);
+                        let draw_rect = Rect::from_center_size(cell.center(), sz * scale);
+                        rui.painter().image(
+                            *tex_id,
+                            draw_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let pill_g = truncated(&rui, title, semibold(11.0), Z100, cell.width() - 24.0);
+                        let pw = pill_g.size().x + 12.0;
+                        let pill_r = Rect::from_min_size(pos2(cell.left() + 8.0, cell.bottom() - 26.0), vec2(pw, 18.0));
+                        rui.painter().rect_filled(pill_r, Rounding::same(5.0), Color32::from_black_alpha(165));
+                        rui.painter().galley(pos2(pill_r.left() + 6.0, pill_r.center().y - pill_g.size().y / 2.0), pill_g, Z100);
+                    }
+                } else {
+                    let av_sz = 72.0;
+                    let pair_gap = 64.0;
+                    let mid = media_rect.center();
+                    let left_c = pos2(mid.x - (av_sz + pair_gap) / 2.0, mid.y - 6.0);
+                    let right_c = pos2(mid.x + (av_sz + pair_gap) / 2.0, mid.y - 6.0);
+
+                    let draw_call_participant = |p: &egui::Painter,
+                                                 center: egui::Pos2,
+                                                 tex: Option<egui::TextureId>,
+                                                 name: &str,
+                                                 muted_mic: bool,
+                                                 deaf: bool,
+                                                 is_app: bool| {
+                        let avr = Rect::from_center_size(center, vec2(av_sz, av_sz));
+                        paint_avatar(p, avr, tex, name);
+                        let badge_c = pos2(avr.right() - 10.0, avr.bottom() - 10.0);
+                        if deaf || muted_mic {
+                            p.circle(badge_c, 12.0, Z950, Stroke::new(2.0_f32, Color32::from_rgb(20, 24, 31)));
+                            if deaf {
+                                crate::ui::icons::paint_headphones(p, badge_c, 13.0, Color32::from_rgb(248, 113, 113), true);
+                            } else {
+                                crate::ui::icons::paint_mic(p, badge_c, 13.0, Color32::from_rgb(248, 113, 113), true);
+                            }
+                        } else if is_app {
+                            p.circle(badge_c, 12.0, EMERALD_500, Stroke::new(2.0_f32, Color32::from_rgb(20, 24, 31)));
+                            crate::ui::icons::paint_desktop_lite_app(p, badge_c, 12.0, Color32::WHITE);
+                        }
+                        let ng = truncated(&rui, name, semibold(12.5), Z100, 120.0);
+                        p.galley(pos2(center.x - ng.size().x / 2.0, avr.bottom() + 8.0), ng, Z100);
+                    };
+
+                    if peer_in_call {
+                        draw_call_participant(
+                            rui.painter(),
+                            left_c,
+                            self_avatar,
+                            &self_name,
+                            !mic_on,
+                            deafened,
+                            true,
+                        );
+                        if let Some((p_mic, p_deaf, p_app)) = peer_room_state {
+                            draw_call_participant(
+                                rui.painter(),
+                                right_c,
+                                avatars.get(&peer_id).copied(),
+                                &peer_name,
+                                !p_mic,
+                                p_deaf,
+                                p_app,
+                            );
+                        }
+                    } else {
+                        draw_call_participant(
+                            rui.painter(),
+                            pos2(mid.x, mid.y - 6.0),
+                            self_avatar,
+                            &self_name,
+                            !mic_on,
+                            deafened,
+                            true,
+                        );
+                    }
+                }
+
+                // Controles compactos da chamada 1:1 no rodapé do palco DM (sem precisar abrir tela de Sala)
+                let pill_w = 5.0 * 36.0 + 4.0 * 4.0 + 16.0;
+                let pill_r = Rect::from_center_size(
+                    pos2(stage_rect.center().x, stage_rect.bottom() - 26.0),
+                    vec2(pill_w, 38.0),
+                );
+                rui.painter().rect(
+                    pill_r,
+                    Rounding::same(10.0),
+                    Z900,
+                    Stroke::new(1.0_f32, Z800),
+                );
+                let mut bar_ui = rui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(pill_r.shrink2(vec2(8.0, 3.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                bar_ui.spacing_mut().item_spacing.x = 4.0;
+                let red_fill = Color32::from_rgb(220, 38, 38);
+                let red_hov = Color32::from_rgb(239, 68, 68);
+                let stage_btn = |ui: &mut egui::Ui,
+                                 tip: &str,
+                                 fill: Color32,
+                                 hover: Color32,
+                                 paint: &dyn Fn(&egui::Painter, egui::Pos2, Color32)| {
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
+                    ui.painter().rect_filled(r, Rounding::same(8.0), if resp.hovered() { hover } else { fill });
+                    paint(ui.painter(), r.center(), Color32::WHITE);
+                    resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand).clicked()
+                };
+                if stage_btn(
+                    &mut bar_ui,
+                    if mic_on { "Desligar microfone" } else { "Ligar microfone" },
+                    if mic_on { Z800 } else { red_fill },
+                    if mic_on { Z700 } else { red_hov },
+                    &|p, ctr, col| crate::ui::icons::paint_mic(p, ctr, 18.0, col, !mic_on),
+                ) {
+                    it.toggle_mic = true;
+                }
+                if stage_btn(
+                    &mut bar_ui,
+                    if deafened { "Ativar áudio" } else { "Desativar áudio" },
+                    if deafened { red_fill } else { Z800 },
+                    if deafened { red_hov } else { Z700 },
+                    &|p, ctr, col| crate::ui::icons::paint_headphones(p, ctr, 18.0, col, deafened),
+                ) {
+                    it.toggle_deafen = true;
+                }
+                if stage_btn(
+                    &mut bar_ui,
+                    if sharing { "Parar compartilhamento" } else { "Compartilhar tela" },
+                    if sharing { EMERALD_500 } else { Z800 },
+                    if sharing { EMERALD } else { Z700 },
+                    &|p, ctr, col| crate::ui::icons::paint_screen(p, ctr, 18.0, col),
+                ) {
+                    it.toggle_screen = true;
+                }
+                if stage_btn(
+                    &mut bar_ui,
+                    if cam_on { "Desligar câmera" } else { "Ligar câmera" },
+                    if cam_on { EMERALD_500 } else { Z800 },
+                    if cam_on { EMERALD } else { Z700 },
+                    &|p, ctr, col| crate::ui::icons::paint_camera(p, ctr, 18.0, col),
+                ) {
+                    it.toggle_cam = true;
+                }
+                if stage_btn(
+                    &mut bar_ui,
+                    "Encerrar chamada",
+                    red_fill,
+                    red_hov,
+                    &|p, ctr, col| crate::ui::icons::paint_hangup(p, ctr, 16.0, col),
+                ) {
+                    it.leave_call = true;
+                }
+                body_top = stage_rect.bottom() + 6.0;
+            } else {
+                body_top = render_dm_call_banner(
+                    &mut rui,
+                    right_rect,
+                    body_top,
+                    avatars.get(&peer_id).copied(),
+                    &peer_id,
+                    &peer_name,
+                    matching_call.as_ref(),
+                    ongoing_msg_room.as_deref(),
+                    &mut it,
+                );
+            }
+
+            let rbody = Rect::from_min_max(pos2(right_rect.left(), body_top), right_rect.max);
+            let mut rbody_ui = rui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rbody)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            render_thread(
+                &mut rbody_ui,
+                st,
+                &avatars,
+                &msg_images,
+                &self_uid,
+                off,
+                now,
+                has_chat_adv,
+                &mut it,
+            );
+        } else {
+            let mut empty_ui = rui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect.shrink(24.0))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            empty_ui.add_space(((right_rect.height() * 0.36) - 24.0).max(24.0));
+            empty_ui.label(RichText::new("Mensagens diretas").size(16.0).semibold().color(Z100));
+            empty_ui.add_space(6.0);
+            empty_ui.label(
+                RichText::new("Selecione uma conversa à esquerda ou abra o perfil de alguém para conversar ou ligar 1:1.")
+                    .size(13.0)
+                    .color(Z400),
+            );
+            if let Some(first) = st.threads.first().cloned() {
+                empty_ui.add_space(14.0);
+                let lbl = if first.display_name.is_empty() {
+                    first.username.clone()
+                } else {
+                    first.display_name.clone()
+                };
+                if empty_ui
+                    .add(
+                        egui::Button::new(RichText::new(format!("Abrir conversa com {lbl}")).size(12.5).color(Color32::WHITE))
+                            .fill(EMERALD_500)
+                            .rounding(Rounding::same(8.0)),
+                    )
+                    .clicked()
+                {
+                    it.select = Some((first.user_id, lbl));
+                }
+            }
+        }
+    }
+
+    render_dm_settings_popup(st, settings_anchor, &mut it, ctx);
+    apply_dm_intent_state(st, &mut it, &token, has_chat_adv, ctx);
+    apply_dm_intent_app(app, it, &self_wm, ctx);
+}
+
+fn preload_dm_assets(
+    app: &mut GoLiveLiteApp,
+    token: &Option<String>,
+    ctx: &egui::Context,
+) -> (HashMap<String, egui::TextureId>, HashMap<String, (egui::TextureId, egui::Vec2)>) {
+    let mut avatars: HashMap<String, egui::TextureId> = HashMap::new();
+    let mut msg_images: HashMap<String, (egui::TextureId, egui::Vec2)> = HashMap::new();
+    let (wanted_av, wanted_imgs, pending_previews) = app
+        .dm_mod
+        .as_ref()
+        .map(|st| {
+            let mut avs: Vec<(String, Option<String>)> =
+                st.threads.iter().map(|t| (t.user_id.clone(), t.avatar_url.clone())).collect();
+            if let Some(uid) = st.active_user_id.clone() {
+                avs.push((uid, st.active_peer_avatar.clone()));
+            }
+            let mut imgs: Vec<String> = Vec::new();
+            let mut prev_urls: Vec<String> = Vec::new();
+            for m in &st.messages {
+                for u in &m.images {
+                    imgs.push(u.clone());
+                }
+                for a in &m.attachments {
+                    if !a.view_once && a.mime.starts_with("image/") && !a.url.is_empty() {
+                        imgs.push(a.url.clone());
+                    }
+                }
+                if let Some(ref u) = m.url {
+                    imgs.push(u.clone());
+                }
+                if let Some(u) = first_http_url(&m.body) {
+                    if !st.link_previews_requested.contains(&u) && !st.link_previews.contains_key(&u) {
+                        prev_urls.push(u);
+                    } else if let Some(Some(pv)) = st.link_previews.get(&u) {
+                        if let Some(ref pi) = pv.image {
+                            imgs.push(pi.clone());
+                        }
+                    }
+                }
+            }
+            for u in &st.pending_images {
+                imgs.push(u.clone());
+            }
+            (avs, imgs, prev_urls)
+        })
+        .unwrap_or_default();
+    for (uid, url) in wanted_av {
+        if let Some(t) = app.resolve_and_load_avatar(url.as_deref()) {
+            avatars.insert(uid, t);
+        }
+    }
+    for url in wanted_imgs {
+        if !msg_images.contains_key(&url) {
+            if let Some((tid, sz)) = app.resolve_image_sized(&url, 320) {
+                msg_images.insert(url, (tid, sz));
+            }
+        }
+    }
+    if let (Some(tok), Some(st)) = (token.clone(), app.dm_mod.as_mut()) {
+        for u in pending_previews.into_iter().take(4) {
+            if st.link_previews_requested.insert(u.clone()) {
+                spawn_dm_link_preview(u, tok.clone(), st.tx.clone(), ctx.clone());
+            }
+        }
+    }
+    (avatars, msg_images)
+}
+
+fn render_dm_settings_popup(
+    st: &mut DmCallState,
+    settings_anchor: Option<Rect>,
+    it: &mut Intent,
+    ctx: &egui::Context,
+) {
     if it.toggle_settings {
         st.show_settings = !st.show_settings;
     }
@@ -965,7 +1827,7 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                         .shadow(egui::epaint::Shadow { offset: vec2(0.0, 20.0), blur: 40.0, spread: -10.0, color: Color32::from_black_alpha(90) })
                         .show(ui, |ui| {
                             ui.set_width(272.0);
-                            render_settings(ui, st, &mut it);
+                            render_settings(ui, st, it);
                         });
                 });
             let clicked_out = ctx.input(|i| {
@@ -978,15 +1840,16 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         } else {
             st.show_settings = false;
         }
-    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && st.editing_msg_id.is_none() {
-        if st.active_user_id.is_some() {
-            it.back = true;
-        } else {
-            it.close = true;
-        }
     }
+}
 
-    // --- Efeitos ---
+fn apply_dm_intent_state(
+    st: &mut DmCallState,
+    it: &mut Intent,
+    token: &Option<String>,
+    has_chat_adv: bool,
+    ctx: &egui::Context,
+) {
     if it.cancel_edit {
         st.editing_msg_id = None;
         st.draft.clear();
@@ -994,10 +1857,10 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     if it.cancel_reply {
         st.reply_to = None;
     }
-    if let Some(r) = it.start_reply {
+    if let Some(r) = it.start_reply.take() {
         st.reply_to = Some(r);
     }
-    if let Some((mid, text)) = it.start_edit {
+    if let Some((mid, text)) = it.start_edit.take() {
         st.editing_msg_id = Some(mid);
         st.draft = text;
     }
@@ -1016,13 +1879,13 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     }
     if it.close {
         st.open = false;
+        st.fullscreen_open = false;
         st.show_settings = false;
     }
     if let Some((uid, name)) = it.select.clone() {
         st.select(&uid, &name);
     }
     if let Some(tok) = token.clone() {
-        // Busca global `/dm/search` ao digitar na lista de conversas
         let trimmed_q = st.search.trim().to_string();
         if st.active_user_id.is_none() && trimmed_q.chars().count() >= 2 && trimmed_q != st.search_last_query {
             st.search_last_query = trimmed_q.clone();
@@ -1031,7 +1894,6 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             st.search_last_query.clear();
             st.search_hits.clear();
         }
-        // Indicador "digitando..." ao enviar rascunho na conversa aberta
         if let Some(ref uid) = st.active_user_id {
             let now_typing = !st.draft.trim().is_empty() && st.editing_msg_id.is_none();
             if now_typing && (!st.was_typing || st.last_typing_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))) {
@@ -1043,10 +1905,10 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 spawn_dm_typing(uid.clone(), tok.clone(), false);
             }
         }
-        if let Some((uid, _)) = it.select {
+        if let Some((uid, _)) = it.select.take() {
             spawn_load_messages(uid, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, before_ts)) = it.load_older {
+        if let Some((uid, before_ts)) = it.load_older.take() {
             st.loading_older = true;
             spawn_load_messages_page(uid, Some(before_ts), tok.clone(), st.tx.clone(), ctx.clone());
         }
@@ -1058,7 +1920,7 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 }
             }
         }
-        if let Some(uid) = it.pick_file {
+        if let Some(uid) = it.pick_file.take() {
             if !st.uploading {
                 st.uploading = true;
                 let tx_u = st.tx.clone();
@@ -1089,35 +1951,81 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     .ok();
             }
         }
-        if let Some((uid, body, reply_id, imgs, atts)) = it.send {
+        if let Some((uid, body, reply_id, imgs, atts)) = it.send.take() {
             st.was_typing = false;
             spawn_send_dm_rich(uid, body, reply_id, None, imgs, atts, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, mid, text)) = it.edit {
+        if let Some((uid, mid, text)) = it.edit.take() {
             spawn_edit_dm(uid, mid, text, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, name)) = it.call {
+        if let Some((uid, name)) = it.call.take() {
             spawn_start_call(uid, name, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, mid, em, on)) = it.react {
+        if let Some((cid, verb)) = it.call_action.take() {
+            spawn_call_action(cid, verb, None, tok.clone(), st.tx.clone(), ctx.clone());
+        }
+        if let Some((uid, mid, em, on)) = it.react.take() {
             spawn_toggle_dm_reaction(uid, mid, em, on, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, mid, pinned)) = it.pin {
+        if let Some((uid, mid, pinned)) = it.pin.take() {
             spawn_pin_dm(uid, mid, pinned, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, pinned)) = it.pin_convo {
+        if let Some((uid, pinned)) = it.pin_convo.take() {
             spawn_pin_conversation(uid, pinned, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some(uid) = it.mark_unread {
+        if let Some(uid) = it.mark_unread.take() {
             spawn_mark_dm_unread(uid, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((uid, mid)) = it.delete {
+        if let Some((uid, mid)) = it.delete.take() {
             spawn_delete_dm(uid, mid, tok.clone(), st.tx.clone(), ctx.clone());
         }
-        if let Some((receipts, allow)) = it.save_settings {
+        if let Some((receipts, allow)) = it.save_settings.take() {
             st.read_receipts = Some(receipts);
             st.allow_from = Some(allow.clone());
             spawn_save_dm_settings(receipts, allow, tok, st.tx.clone(), ctx.clone());
+        }
+    }
+}
+
+fn apply_dm_intent_app(
+    app: &mut GoLiveLiteApp,
+    it: Intent,
+    self_wm: &str,
+    ctx: &egui::Context,
+) {
+    if it.expand_fullscreen {
+        app.expand_dm_to_groups_fullscreen(ctx);
+    }
+    if it.collapse_compact {
+        app.collapse_dm_to_compact_modal();
+    }
+    if let Some((room, pid, pname)) = it.join_call_room {
+        app.join_dm_call_in_groups(&room, Some(&pid), Some(&pname), ctx);
+    }
+    if it.toggle_mic {
+        app.toggle_mic();
+    }
+    if it.toggle_deafen {
+        app.toggle_deafen();
+    }
+    if it.toggle_screen {
+        if !app.active_screen_slots.is_empty() {
+            app.stop_all_screen_shares();
+        } else {
+            app.open_share_picker();
+        }
+    }
+    if it.toggle_cam {
+        app.toggle_camera();
+    }
+    if it.leave_call {
+        app.leave_room();
+    }
+    if it.focus_call_stage {
+        app.room_docked = false;
+        #[cfg(feature = "mod_grupos")]
+        if let Some(ref mut gm) = app.groups_mod {
+            gm.overlay_open = false;
         }
     }
     if let Some(uid) = it.profile {
@@ -1133,7 +2041,7 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         if let Some((vo_id, vo_title, _wm)) = it.open_view_once {
             let tok_vo = app.config.account_token.clone();
             let ca = app.chat_adv.get_or_insert_with(|| Box::new(crate::ui::chat_adv_view::ChatAdvState::new()));
-            ca.request_open_view_once(tok_vo.as_deref(), &vo_id, &vo_title, &self_wm, ctx);
+            ca.request_open_view_once(tok_vo.as_deref(), &vo_id, &vo_title, self_wm, ctx);
         }
         if let Some(url) = it.open_lightbox {
             let ca = app.chat_adv.get_or_insert_with(|| Box::new(crate::ui::chat_adv_view::ChatAdvState::new()));
@@ -1141,7 +2049,7 @@ pub fn render_dm_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         }
     }
     #[cfg(not(feature = "mod_chat_avancado"))]
-    let _ = (it.open_view_once, it.open_lightbox, self_wm);
+    let _ = (it.open_view_once, it.open_lightbox, self_wm, ctx);
 }
 
 /// A lista: busca (`rounded-xl border-zinc-700 bg-zinc-900 py-1.5 pl-8`) e as conversas
@@ -1232,7 +2140,10 @@ fn render_list(
             let row_w = list_r.width() - 16.0;
             let (row, resp) = ui.allocate_exact_size(vec2(list_r.width(), 60.0), Sense::click());
             let row = Rect::from_min_size(pos2(row.left() + 8.0, row.top()), vec2(row_w, 60.0));
-            if resp.hovered() {
+            let selected = st.active_user_id.as_deref() == Some(t.user_id.as_str());
+            if selected {
+                ui.painter().rect(row, Rounding::same(12.0), Z900, Stroke::new(1.0_f32, Z700));
+            } else if resp.hovered() {
                 ui.painter().rect_filled(row, Rounding::same(12.0), Z900);
             }
             let av = Rect::from_min_size(pos2(row.left() + 8.0, row.center().y - 20.0), vec2(40.0, 40.0));
@@ -1652,7 +2563,32 @@ fn bubble(
     let body = match m.kind.as_deref() {
         Some("gif") if m.body.is_empty() => "GIF".to_string(),
         Some("image") if m.body.is_empty() && m.images.is_empty() && m.attachments.is_empty() => "Imagem".to_string(),
-        Some("call") if m.body.is_empty() => "Chamada".to_string(),
+        Some("call") if m.body.is_empty() => {
+            if let Some(ref c) = m.call {
+                match c.state.as_str() {
+                    "ongoing" => "Chamada em andamento".to_string(),
+                    "ringing" => {
+                        if mine { "Você iniciou uma chamada".to_string() } else { "Chamada recebida".to_string() }
+                    }
+                    "missed" => "Chamada perdida".to_string(),
+                    "declined" => "Chamada recusada".to_string(),
+                    "cancelled" => {
+                        if mine { "Você cancelou a chamada".to_string() } else { "Chamada cancelada".to_string() }
+                    }
+                    "ended" => {
+                        let secs = c.duration_ms.unwrap_or(0) / 1000;
+                        if secs > 0 {
+                            format!("Chamada encerrada · {}:{:02}", secs / 60, secs % 60)
+                        } else {
+                            "Chamada encerrada".to_string()
+                        }
+                    }
+                    _ => "Chamada".to_string(),
+                }
+            } else {
+                "Chamada".to_string()
+            }
+        }
         _ => m.body.clone(),
     };
     if let Some(ref rep) = m.reply_to {
@@ -1925,131 +2861,180 @@ pub fn render_call_overlay(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         }
     }
     let avatar = app.resolve_and_load_avatar(call.peer_avatar.as_deref());
-    let screen = ctx.screen_rect();
     let mut act: Option<(&'static str, Option<String>)> = None;
 
-    egui::Area::new(egui::Id::new("golive_call_backdrop"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(128));
+    let render_card_body = |ui: &mut egui::Ui,
+                            card_w: f32,
+                            st: &mut DmCallState,
+                            act: &mut Option<(&'static str, Option<String>)>,
+                            drag_vp: Option<&egui::Context>| {
+        ui.set_width(card_w);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Area superior arrastavel quando em janela OS flutuante
+        ui.add_space(28.0);
+        let top_resp = ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
+            let alpha = if call.incoming {
+                let t = ui.input(|i| i.time);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                0.75 + 0.25 * ((t * std::f64::consts::PI).cos() as f32).abs()
+            } else {
+                1.0
+            };
+            if let Some(t) = avatar {
+                ui.painter().add(egui::Shape::circle_filled(r.center(), 40.0, Z800));
+                crate::ui::icons::paint_circular_avatar(ui.painter(), r, t, Stroke::NONE);
+                if alpha < 1.0 {
+                    ui.painter().circle_filled(r.center(), 40.0, Z900.gamma_multiply(1.0 - alpha));
+                }
+            } else {
+                paint_avatar(ui.painter(), r, None, &call.peer_name);
+            }
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(RichText::new(&call.peer_name).size(18.0).semibold().color(Z100)).truncate());
+            ui.label(
+                RichText::new(if call.incoming { "está te ligando…" } else { "chamando…" })
+                    .size(14.0)
+                    .color(Z400),
+            );
         });
-
-    let w = (screen.width() - 32.0).min(384.0);
-    egui::Area::new(egui::Id::new("golive_call_card"))
-        .order(egui::Order::Tooltip)
-        .pivot(Align2::CENTER_CENTER)
-        .fixed_pos(screen.center())
-        .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(Z900)
-                .stroke(Stroke::new(1.0_f32, Z700))
-                .rounding(Rounding::same(16.0))
-                .shadow(egui::epaint::Shadow { offset: vec2(0.0, 25.0), blur: 50.0, spread: -12.0, color: Color32::from_black_alpha(110) })
-                .show(ui, |ui| {
-                    ui.set_width(w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    // `flex flex-col items-center gap-3 px-6 pb-5 pt-7`
-                    ui.add_space(28.0);
-                    ui.vertical_centered(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
-                        // So a chamada recebida pulsa (`animate-pulse`).
-                        let alpha = if call.incoming {
-                            let t = ui.input(|i| i.time);
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                            0.75 + 0.25 * ((t * std::f64::consts::PI).cos() as f32).abs()
-                        } else {
-                            1.0
-                        };
-                        if let Some(t) = avatar {
-                            ui.painter().add(egui::Shape::circle_filled(r.center(), 40.0, Z800));
-                            crate::ui::icons::paint_circular_avatar(ui.painter(), r, t, Stroke::NONE);
-                            if alpha < 1.0 {
-                                ui.painter().circle_filled(r.center(), 40.0, Z900.gamma_multiply(1.0 - alpha));
-                            }
-                        } else {
-                            paint_avatar(ui.painter(), r, None, &call.peer_name);
-                        }
-                        ui.add_space(12.0);
-                        ui.add(egui::Label::new(RichText::new(&call.peer_name).size(18.0).semibold().color(Z100)).truncate());
-                        ui.label(
-                            RichText::new(if call.incoming { "está te ligando…" } else { "chamando…" })
-                                .size(14.0)
-                                .color(Z400),
+        if let Some(vctx) = drag_vp {
+            let drag = ui.interact(top_resp.response.rect, egui::Id::new("golive_call_vp_drag"), Sense::drag());
+            if drag.drag_started() {
+                vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+        ui.add_space(20.0);
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, Z800));
+        egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            ui.set_width(card_w - 24.0);
+            let full_w = ui.available_width();
+            let big_button = |ui: &mut egui::Ui, label: &str, icon: (&'static str, &[&str]), fill: Color32, hover: Color32, fg: Color32, bw: f32| {
+                let (r, resp) = ui.allocate_exact_size(vec2(bw, 44.0), Sense::click());
+                ui.painter().rect_filled(r, Rounding::same(12.0), if resp.hovered() { hover } else { fill });
+                let g = ui.painter().layout_no_wrap(label.to_string(), semibold(16.0), fg);
+                let total = 20.0 + 8.0 + g.size().x;
+                let x0 = r.center().x - total / 2.0;
+                svg_icon::paint(ui.painter(), icon.0, icon.1, pos2(x0 + 10.0, r.center().y), 20.0, fg);
+                ui.painter().galley(pos2(x0 + 28.0, r.center().y - g.size().y / 2.0), g, fg);
+                resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+            };
+            if call.incoming {
+                let id = egui::Id::new("golive_call_reason");
+                let focused = ui.memory(|m| m.has_focus(id));
+                if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                    *act = Some(("decline", Some(st.decline_note.trim().to_string())));
+                }
+                egui::Frame::none()
+                    .fill(Z950)
+                    .stroke(Stroke::new(1.0_f32, if focused { Z500 } else { Z700 }))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut st.decline_note)
+                                .id(id)
+                                .frame(false)
+                                .desired_rows(2)
+                                .char_limit(500)
+                                .font(regular(14.0))
+                                .text_color(Z100)
+                                .hint_text(RichText::new("Motivo da recusa (opcional)").color(Z500))
+                                .desired_width(full_w - 24.0),
                         );
                     });
-                    ui.add_space(20.0);
-                    // `flex flex-col gap-2 border-t border-zinc-800 p-3`
-                    let y = ui.cursor().top();
-                    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, Z800));
-                    egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
-                        ui.set_width(w - 24.0);
-                        let Some(st) = app.dm_mod.as_mut() else { return };
-                        let full_w = ui.available_width();
-                        let big_button = |ui: &mut egui::Ui, label: &str, icon: (&'static str, &[&str]), fill: Color32, hover: Color32, fg: Color32, bw: f32| {
-                            let (r, resp) = ui.allocate_exact_size(vec2(bw, 44.0), Sense::click());
-                            ui.painter().rect_filled(r, Rounding::same(12.0), if resp.hovered() { hover } else { fill });
-                            let g = ui.painter().layout_no_wrap(label.to_string(), semibold(16.0), fg);
-                            let total = 20.0 + 8.0 + g.size().x;
-                            let x0 = r.center().x - total / 2.0;
-                            svg_icon::paint(ui.painter(), icon.0, icon.1, pos2(x0 + 10.0, r.center().y), 20.0, fg);
-                            ui.painter().galley(pos2(x0 + 28.0, r.center().y - g.size().y / 2.0), g, fg);
-                            resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                        };
-                        if call.incoming {
-                            let id = egui::Id::new("golive_call_reason");
-                            let focused = ui.memory(|m| m.has_focus(id));
-                            if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                                act = Some(("decline", Some(st.decline_note.trim().to_string())));
-                            }
-                            egui::Frame::none()
-                                .fill(Z950)
-                                .stroke(Stroke::new(1.0_f32, if focused { Z500 } else { Z700 }))
-                                .rounding(Rounding::same(12.0))
-                                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut st.decline_note)
-                                            .id(id)
-                                            .frame(false)
-                                            .desired_rows(2)
-                                            .char_limit(500)
-                                            .font(regular(14.0))
-                                            .text_color(Z100)
-                                            .hint_text(RichText::new("Motivo da recusa (opcional)").color(Z500))
-                                            .desired_width(full_w - 24.0),
-                                    );
-                                });
-                            ui.add_space(8.0);
-                            let bw = (full_w - 8.0) / 2.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if big_button(ui, "Recusar", ("md_call_end", svg_icon::MD_CALL_END), Z800, Z700, Color32::from_rgb(228, 228, 231), bw) {
-                                    act = Some(("decline", Some(st.decline_note.trim().to_string())));
-                                }
-                                if big_button(ui, "Atender", ("md_call", svg_icon::MD_CALL), EMERALD, EMERALD_500, Color32::WHITE, bw) {
-                                    act = Some(("accept", None));
-                                }
-                            });
-                        } else if big_button(
-                            ui,
-                            "Cancelar",
-                            ("md_call_end", svg_icon::MD_CALL_END),
-                            Color32::from_rgb(220, 38, 38),
-                            Color32::from_rgb(239, 68, 68),
-                            Color32::WHITE,
-                            full_w,
-                        ) {
-                            act = Some(("cancel", None));
-                        }
-                    });
+                ui.add_space(8.0);
+                let bw = (full_w - 8.0) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if big_button(ui, "Recusar", ("md_call_end", svg_icon::MD_CALL_END), Z800, Z700, Color32::from_rgb(228, 228, 231), bw) {
+                        *act = Some(("decline", Some(st.decline_note.trim().to_string())));
+                    }
+                    if big_button(ui, "Atender", ("md_call", svg_icon::MD_CALL), EMERALD, EMERALD_500, Color32::WHITE, bw) {
+                        *act = Some(("accept", None));
+                    }
                 });
+            } else if big_button(
+                ui,
+                "Cancelar",
+                ("md_call_end", svg_icon::MD_CALL_END),
+                Color32::from_rgb(220, 38, 38),
+                Color32::from_rgb(239, 68, 68),
+                Color32::WHITE,
+                full_w,
+            ) {
+                *act = Some(("cancel", None));
+            }
         });
+    };
+
+    let pop_w = 384.0_f32;
+    let pop_h = if call.incoming { 332.0_f32 } else { 264.0_f32 };
+    let vp_id = egui::ViewportId::from_hash_of("golive_call_popup_viewport");
+    let builder = egui::ViewportBuilder::default()
+        .with_title(format!("Go Live - Lite • {}", call.peer_name))
+        .with_inner_size([pop_w, pop_h])
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_always_on_top()
+        .with_icon(std::sync::Arc::new(crate::ui::app_icon::build_window_icon()));
+
+    ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+        if vp_ctx.input(|i| i.viewport().close_requested()) {
+            act = Some((if call.incoming { "decline" } else { "cancel" }, None));
+        }
+        if class == egui::ViewportClass::Embedded {
+            let screen = vp_ctx.screen_rect();
+            egui::Area::new(egui::Id::new("golive_call_backdrop"))
+                .order(egui::Order::Debug)
+                .fixed_pos(screen.min)
+                .show(vp_ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(128));
+                });
+            let w = (screen.width() - 32.0).min(pop_w);
+            egui::Area::new(egui::Id::new("golive_call_card"))
+                .order(egui::Order::Debug)
+                .pivot(Align2::CENTER_CENTER)
+                .fixed_pos(screen.center())
+                .show(vp_ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Z900)
+                        .stroke(Stroke::new(1.0_f32, Z700))
+                        .rounding(Rounding::same(16.0))
+                        .shadow(egui::epaint::Shadow { offset: vec2(0.0, 25.0), blur: 50.0, spread: -12.0, color: Color32::from_black_alpha(110) })
+                        .show(ui, |ui| {
+                            if let Some(st) = app.dm_mod.as_mut() {
+                                render_card_body(ui, w, st, &mut act, None);
+                            }
+                        });
+                });
+        } else {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(Z900)
+                        .stroke(Stroke::new(1.5_f32, Z700))
+                        .rounding(Rounding::same(14.0)),
+                )
+                .show(vp_ctx, |ui| {
+                    if let Some(st) = app.dm_mod.as_mut() {
+                        render_card_body(ui, ui.available_width(), st, &mut act, Some(vp_ctx));
+                    }
+                });
+        }
+    });
 
     if let (Some((verb, note)), Some(st)) = (act, app.dm_mod.as_mut()) {
         if verb == "decline" {
             st.decline_note.clear();
+        }
+        if verb == "accept" {
+            app.window_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         spawn_call_action(call.call_id, verb, note, tok, st.tx.clone(), ctx.clone());
     }
@@ -2072,7 +3057,7 @@ fn render_call_notice(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
     let screen = ctx.screen_rect();
     let resp = egui::Area::new(egui::Id::new("golive_call_notice"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Debug)
         .pivot(Align2::CENTER_TOP)
         .fixed_pos(pos2(screen.center().x, screen.top() + 72.0))
         .show(ctx, |ui| {

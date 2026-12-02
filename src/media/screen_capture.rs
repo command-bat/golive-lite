@@ -524,6 +524,44 @@ impl GdiScreenCapturer {
                 return false;
             }
 
+            // Desenha o cursor do Windows na captura GDI (fallback quando DXGI/WGC nao estiverem ativos)
+            let mut ci = windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO {
+                cbSize: size_of::<windows_sys::Win32::UI::WindowsAndMessaging::CURSORINFO>() as u32,
+                flags: 0,
+                hCursor: null_mut(),
+                ptScreenPos: std::mem::zeroed(),
+            };
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorInfo(&mut ci) != 0
+                && (ci.flags & windows_sys::Win32::UI::WindowsAndMessaging::CURSOR_SHOWING) != 0
+                && !ci.hCursor.is_null()
+            {
+                let mut ii: windows_sys::Win32::UI::WindowsAndMessaging::ICONINFO = std::mem::zeroed();
+                let (hx, hy) = if windows_sys::Win32::UI::WindowsAndMessaging::GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                    if !ii.hbmMask.is_null() {
+                        DeleteObject(ii.hbmMask);
+                    }
+                    if !ii.hbmColor.is_null() {
+                        DeleteObject(ii.hbmColor);
+                    }
+                    (ii.xHotspot as i32, ii.yHotspot as i32)
+                } else {
+                    (0, 0)
+                };
+                let draw_x = ci.ptScreenPos.x - monitor.x - hx;
+                let draw_y = ci.ptScreenPos.y - monitor.y - hy;
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::DrawIconEx(
+                    self.mem_dc,
+                    draw_x,
+                    draw_y,
+                    ci.hCursor,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::DI_NORMAL,
+                );
+            }
+
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,

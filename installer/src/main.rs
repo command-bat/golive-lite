@@ -133,6 +133,7 @@ const IDC_P1_UNINSTALL_BTN: usize = 205;
 
 // Pagina 2 (Modificacoes)
 const IDC_P2_HINT: usize = 301;
+const IDC_P2_SELECT_ALL: usize = 302;
 const IDC_P2_MOD_BASE: usize = 1000; // 1000.. (dentro do painel com rolagem)
 const IDC_P2_MOD_DESC_BASE: usize = 1100; // 1100..
 const IDC_P2_SUMMARY: usize = 350;
@@ -169,7 +170,16 @@ const BUILTIN_MODS: &[&str] = &[
     "midia_sala",
     "controle_remoto",
     "chat_avancado",
+    "efeitos_camera",
+    "camera_celular",
+    "discord_rpc",
+    "modo_streamer",
+    "atalhos",
+    "efeitos_sonoros",
+    "telas_completas",
 ];
+
+static EMBEDDED_CATALOG_JSON: &[u8] = include_bytes!("../../modifications.json");
 
 /// API do Go Live: o catalogo de modificacoes vem dela (o admin cria/edita/desativa sem
 /// precisar de um setup novo). `GOLIVE_LITE_API_BASE` troca o servidor para testes.
@@ -379,6 +389,20 @@ const GITHUB_REPO: Option<&str> = match option_env!("GOLIVE_LITE_GITHUB_REPO") {
 
 /// Le um `modifications.json` de catalogo ao lado do instalador (ex.: `dist/` ou `dist/release/`
 /// durante testes locais antes de publicar a release no GitHub ou cadastrar no admin).
+fn parse_disabled_ids(raw: &[u8]) -> Vec<String> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("modifications").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|m| m.get("status").and_then(|s| s.as_str()) == Some("disabled"))
+        .filter_map(|m| m.get("id").and_then(|s| s.as_str()))
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
 fn read_adjacent_catalog() -> Option<Vec<ModEntry>> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.parent()?.join("modifications.json");
@@ -386,10 +410,17 @@ fn read_adjacent_catalog() -> Option<Vec<ModEntry>> {
     parse_remote_catalog(&raw).filter(|mods| !mods.is_empty())
 }
 
-fn merge_adjacent_catalog(mut mods: Vec<ModEntry>) -> Vec<ModEntry> {
+fn merge_adjacent_catalog(mut mods: Vec<ModEntry>, disabled: &[String]) -> Vec<ModEntry> {
     if let Some(adj) = read_adjacent_catalog() {
         for m in adj {
-            if !mods.iter().any(|existing| existing.id == m.id) {
+            if !disabled.iter().any(|d| d == &m.id) && !mods.iter().any(|existing| existing.id == m.id) {
+                mods.push(m);
+            }
+        }
+    }
+    if let Some(emb) = parse_remote_catalog(EMBEDDED_CATALOG_JSON) {
+        for m in emb {
+            if !disabled.iter().any(|d| d == &m.id) && !mods.iter().any(|existing| existing.id == m.id) {
                 mods.push(m);
             }
         }
@@ -400,27 +431,26 @@ fn merge_adjacent_catalog(mut mods: Vec<ModEntry>) -> Vec<ModEntry> {
 /// O catalogo vem da API do Go Live, que junta o `modifications.json` da ultima release do
 /// GitHub com o que o admin mudou (desativar, renomear). Se a API falhar, le o GitHub direto.
 /// Se houver um `modifications.json` de catalogo ao lado do setup (build/teste local), mescla
-/// quaisquer modificacoes novas que ainda nao subiram para a release/API.
+/// quaisquer modificacoes novas que ainda nao subiram para a release/API, alem do catalogo embutido.
 fn fetch_remote_catalog() -> Option<Vec<ModEntry>> {
     let url = format!("{}/lite/modifications", lite_api_base());
-    if let Some(mods) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {})
-        .ok()
-        .and_then(|raw| parse_remote_catalog(&raw))
-        .filter(|mods| !mods.is_empty())
-    {
-        return Some(merge_adjacent_catalog(mods));
+    if let Ok(raw) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {}) {
+        if let Some(mods) = parse_remote_catalog(&raw).filter(|m| !m.is_empty()) {
+            let disabled = parse_disabled_ids(&raw);
+            return Some(merge_adjacent_catalog(mods, &disabled));
+        }
     }
     if let Some(repo) = GITHUB_REPO.map(str::trim).filter(|r| r.split('/').count() == 2) {
         let url = format!("https://github.com/{}/releases/latest/download/modifications.json", repo);
-        if let Some(mods) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {})
-            .ok()
-            .and_then(|raw| parse_remote_catalog(&raw))
-            .filter(|mods| !mods.is_empty())
-        {
-            return Some(merge_adjacent_catalog(mods));
+        if let Ok(raw) = winhttp_download_bytes_with_timeout(4_000, &url, &mut |_, _| {}) {
+            if let Some(mods) = parse_remote_catalog(&raw).filter(|m| !m.is_empty()) {
+                let disabled = parse_disabled_ids(&raw);
+                return Some(merge_adjacent_catalog(mods, &disabled));
+            }
         }
     }
     read_adjacent_catalog()
+        .or_else(|| parse_remote_catalog(EMBEDDED_CATALOG_JSON).filter(|m| !m.is_empty()))
 }
 
 /// O catalogo (buscado uma vez; bloqueia no maximo ~4s se ainda estiver buscando).
@@ -2413,6 +2443,7 @@ struct WizardState {
     details_log: String,
     /// Checkboxes da etapa 2 ja criados (dependem do catalogo da API).
     page2_built: bool,
+    page2_default_applied: bool,
     font_regular: isize,
     font_bold: isize,
     font_title: isize,
@@ -2675,7 +2706,9 @@ fn refresh_page1_detection(hwnd: isize, st: &mut WizardState) {
 
 fn refresh_page2_summary(hwnd: isize, st: &mut WizardState) {
     let mut selected = Vec::new();
+    let mut total_count = 0usize;
     for (idx, spec) in installable_mods().into_iter().take(MAX_PAGE2_MODS).enumerate() {
+        total_count += 1;
         let chk = is_checked(hwnd, IDC_P2_MOD_BASE + idx);
         if chk {
             selected.push(spec.id.to_string());
@@ -2697,6 +2730,11 @@ fn refresh_page2_summary(hwnd: isize, st: &mut WizardState) {
             &format!("{}{}", spec.name, status_tag),
         );
     }
+    set_checked(
+        hwnd,
+        IDC_P2_SELECT_ALL,
+        total_count > 0 && selected.len() == total_count,
+    );
     st.opts.selected_modifications = selected;
 
     let txt = if st.opts.selected_modifications.is_empty() {
@@ -2747,6 +2785,7 @@ fn show_page(hwnd: isize, st: &mut WizardState, page: WizardPage) {
         show_ctrl(hwnd, id, false);
     }
     show_ctrl(hwnd, IDC_P2_HINT, false);
+    show_ctrl(hwnd, IDC_P2_SELECT_ALL, false);
     show_ctrl(hwnd, IDC_P2_PANEL, false);
     show_ctrl(hwnd, IDC_P2_SUMMARY, false);
     for idx in 0..MAX_PAGE2_MODS {
@@ -2806,11 +2845,19 @@ fn show_page(hwnd: isize, st: &mut WizardState, page: WizardPage) {
                 "Recursos opcionais. Dá para mudar depois rodando o instalador de novo.",
             );
             show_ctrl(hwnd, IDC_P2_HINT, true);
+            show_ctrl(hwnd, IDC_P2_SELECT_ALL, true);
             show_ctrl(hwnd, IDC_P2_PANEL, true);
             show_ctrl(hwnd, IDC_P2_SUMMARY, true);
 
             if st.existing_in_dir && !st.opts.mods_specified {
                 st.opts.selected_modifications = st.existing_mods.clone();
+            } else if !st.existing_in_dir && !st.opts.mods_specified && !st.page2_default_applied {
+                st.page2_default_applied = true;
+                st.opts.selected_modifications = installable_mods()
+                    .into_iter()
+                    .take(MAX_PAGE2_MODS)
+                    .map(|m| m.id.clone())
+                    .collect();
             }
             for (idx, spec) in installable_mods().into_iter().take(MAX_PAGE2_MODS).enumerate() {
                 show_ctrl(hwnd, IDC_P2_MOD_BASE + idx, true);
@@ -3110,7 +3157,11 @@ unsafe extern "system" fn wizard_wnd_proc(
             spawn_ctrl(
                 hwnd, h_inst, "STATIC",
                 "Marque só o que você vai usar. Quanto menos, mais leve.",
-                SS_LEFT, 0, 24, 106, 486, 18, IDC_P2_HINT, st.font_regular,
+                SS_LEFT, 0, 24, 106, 328, 18, IDC_P2_HINT, st.font_regular,
+            );
+            spawn_ctrl(
+                hwnd, h_inst, "BUTTON", "Selecionar todos",
+                BS_AUTOCHECKBOX | WS_TABSTOP, 0, 360, 105, 150, 20, IDC_P2_SELECT_ALL, st.font_bold,
             );
             // Os checkboxes das modificacoes sao criados por ensure_page2_controls (catalogo da API).
             spawn_ctrl(
@@ -3294,6 +3345,16 @@ unsafe extern "system" fn wizard_wnd_proc(
 
                 if ctl_id == IDC_P1_DIR_EDIT && notify_code == EN_CHANGE && st.page == WizardPage::Folder {
                     refresh_page1_detection(hwnd, st);
+                    return 0;
+                }
+
+                if ctl_id == IDC_P2_SELECT_ALL {
+                    let chk = is_checked(hwnd, IDC_P2_SELECT_ALL);
+                    for idx in 0..page2_mod_count() {
+                        set_checked(hwnd, IDC_P2_MOD_BASE + idx, chk);
+                    }
+                    refresh_page2_summary(hwnd, st);
+                    mods_panel::redraw();
                     return 0;
                 }
 
@@ -3560,6 +3621,7 @@ fn run_wizard_gui(mut opts: SetupOptions) -> i32 {
             details_expanded: false,
             details_log: String::new(),
             page2_built: false,
+            page2_default_applied: false,
             font_regular: 0,
             font_bold: 0,
             font_title: 0,

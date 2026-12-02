@@ -31,6 +31,13 @@ pub const MOD_GRAVACAO: &str = "gravacao";
 pub const MOD_MIDIA_SALA: &str = "midia_sala";
 pub const MOD_CONTROLE_REMOTO: &str = "controle_remoto";
 pub const MOD_CHAT_AVANCADO: &str = "chat_avancado";
+pub const MOD_EFEITOS_CAMERA: &str = "efeitos_camera";
+pub const MOD_CAMERA_CELULAR: &str = "camera_celular";
+pub const MOD_DISCORD_RPC: &str = "discord_rpc";
+pub const MOD_MODO_STREAMER: &str = "modo_streamer";
+pub const MOD_ATALHOS: &str = "atalhos";
+pub const MOD_EFEITOS_SONOROS: &str = "efeitos_sonoros";
+pub const MOD_TELAS_COMPLETAS: &str = "telas_completas";
 
 pub const ALL_BUILTIN_MODS: &[(&str, &str, &str)] = &[
     (MOD_FERRAMENTAS, "Ferramentas", "Ferramentas colaborativas na sala (lousa, enquete, roleta, notas, codigo, tarefas, calculadora, docs e planilhas)"),
@@ -46,6 +53,13 @@ pub const ALL_BUILTIN_MODS: &[(&str, &str, &str)] = &[
     (MOD_MIDIA_SALA, "Musica e videos na sala", "Barra de musica sincronizada da sala com fila e fontes de video (YouTube, Twitch e Kick)"),
     (MOD_CONTROLE_REMOTO, "Controle remoto e transcricao", "Controle remoto P2P sobre telas compartilhadas e transcricao ao vivo da chamada"),
     (MOD_CHAT_AVANCADO, "Chat avancado", "Envio de GIFs, emojis personalizados, anexos/imagens com visualizacao unica e busca no historico do chat"),
+    (MOD_EFEITOS_CAMERA, "Fundo virtual e efeitos de camera", "Desfoque, fundos virtuais, imagem personalizada e ajustes na camera nativa"),
+    (MOD_CAMERA_CELULAR, "Camera pelo celular via QR", "Use a camera e microfone do celular na chamada escaneando o QR Code"),
+    (MOD_DISCORD_RPC, "Discord Rich Presence", "Mostra sua chamada e atividade do Go Live no seu perfil do Discord"),
+    (MOD_MODO_STREAMER, "Modo Streamer e Fonte OBS", "Oculta codigos da sala e gera links autenticados para Browser Source no OBS"),
+    (MOD_ATALHOS, "Atalhos globais de teclado", "Teclas globais para mutar, ensurdecer, PTT, compartilhar tela, clipe e musica"),
+    (MOD_EFEITOS_SONOROS, "Efeitos sonoros e resumo", "Sons sintetizados de sala/microfone/mencoes e resumo pos-transmissao"),
+    (MOD_TELAS_COMPLETAS, "Telas completas (sem links externos)", "Substitui todos os links externos por telas e pre-visualizacoes nativas no app"),
 ];
 
 pub const PRODUCTION_SIGNALING_URL: &str = "wss://apigolive.nemtudo.me/ws";
@@ -62,6 +76,73 @@ pub fn signaling_ws_url() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| PRODUCTION_SIGNALING_URL.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: i32,
+}
+
+impl HotkeyBinding {
+    pub fn is_empty(&self) -> bool {
+        self.vk <= 0
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.vk <= 0 {
+            return "Nenhum".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.ctrl && self.vk != 0x11 {
+            parts.push("Ctrl");
+        }
+        if self.alt && self.vk != 0x12 {
+            parts.push("Alt");
+        }
+        if self.shift && self.vk != 0x10 {
+            parts.push("Shift");
+        }
+        parts.push(vk_name(self.vk));
+        parts.join(" + ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscordRpcSettings {
+    pub enabled: bool,
+    pub hide_private_details: bool,
+    pub show_public_room_name: bool,
+    pub show_group_name: bool,
+    pub show_join_button: bool,
+    pub show_private_counter: bool,
+    pub show_account_info: bool,
+    pub show_activity_stats: bool,
+    pub custom_client_id: String,
+}
+
+impl Default for DiscordRpcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hide_private_details: true,
+            show_public_room_name: true,
+            show_group_name: false,
+            show_join_button: true,
+            show_private_counter: true,
+            show_account_info: true,
+            show_activity_stats: true,
+            custom_client_id: String::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Configuracoes locais persistidas do GoLive Lite (em JSON minimo, sem SQLite).
@@ -85,6 +166,8 @@ pub struct AppConfig {
     pub mic_vad_threshold: f32,
     pub push_to_talk_enabled: bool,
     pub push_to_talk_vk: i32,
+    #[serde(default = "default_true")]
+    pub noise_suppression_enabled: bool,
     pub mic_device_name: Option<String>,
     pub speaker_device_name: Option<String>,
 
@@ -120,6 +203,24 @@ pub struct AppConfig {
     /// "Gravação" do menu da sala (`recordingMode` do site): botao de gravar em cada tela/camera.
     #[serde(default)]
     pub tile_record_mode: bool,
+    #[serde(default)]
+    pub streamer_mode: bool,
+    #[serde(default = "default_true")]
+    pub sound_effects_enabled: bool,
+    #[serde(default)]
+    pub shortcuts: HashMap<String, HotkeyBinding>,
+    #[serde(default)]
+    pub discord_rpc: DiscordRpcSettings,
+    #[serde(default)]
+    pub phone_cam_host_id: String,
+    #[serde(default)]
+    pub phone_cam_source: Option<String>,
+    #[serde(default)]
+    pub phone_mic_source: Option<String>,
+    #[serde(default)]
+    pub selected_camera_index: usize,
+    #[serde(default)]
+    pub hide_stream_summary: bool,
 }
 
 impl Default for AppConfig {
@@ -141,6 +242,7 @@ impl Default for AppConfig {
             mic_vad_threshold: 0.004,
             push_to_talk_enabled: false,
             push_to_talk_vk: 0x56, // Tecla 'V' por padrao
+            noise_suppression_enabled: true,
             mic_device_name: None,
             speaker_device_name: None,
 
@@ -166,6 +268,15 @@ impl Default for AppConfig {
             worn_theme_id: None,
             clips_buffer_enabled: false,
             tile_record_mode: false,
+            streamer_mode: false,
+            sound_effects_enabled: true,
+            shortcuts: HashMap::new(),
+            discord_rpc: DiscordRpcSettings::default(),
+            phone_cam_host_id: new_install_id(seed.wrapping_mul(2862933555777941757)),
+            phone_cam_source: None,
+            phone_mic_source: None,
+            selected_camera_index: 0,
+            hide_stream_summary: false,
         }
     }
 }
@@ -365,20 +476,86 @@ pub fn simple_random_u64() -> u64 {
 
 pub fn vk_name(vk: i32) -> &'static str {
     match vk {
-        0x56 => "V",
-        0x42 => "B",
-        0x43 => "C",
-        0x46 => "F",
-        0x47 => "G",
-        0x54 => "T",
-        0x5A => "Z",
-        0x58 => "X",
-        0x12 => "Alt",
-        0x11 => "Ctrl",
-        0x10 => "Shift",
-        0x20 => "Espaco",
+        0x04 => "Mouse Meio",
         0x05 => "Mouse X1",
         0x06 => "Mouse X2",
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x10 => "Shift",
+        0x11 => "Ctrl",
+        0x12 => "Alt",
+        0x14 => "CapsLock",
+        0x20 => "Espaço",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "←",
+        0x26 => "↑",
+        0x27 => "→",
+        0x28 => "↓",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x30 => "0",
+        0x31 => "1",
+        0x32 => "2",
+        0x33 => "3",
+        0x34 => "4",
+        0x35 => "5",
+        0x36 => "6",
+        0x37 => "7",
+        0x38 => "8",
+        0x39 => "9",
+        0x41 => "A",
+        0x42 => "B",
+        0x43 => "C",
+        0x44 => "D",
+        0x45 => "E",
+        0x46 => "F",
+        0x47 => "G",
+        0x48 => "H",
+        0x49 => "I",
+        0x4A => "J",
+        0x4B => "K",
+        0x4C => "L",
+        0x4D => "M",
+        0x4E => "N",
+        0x4F => "O",
+        0x50 => "P",
+        0x51 => "Q",
+        0x52 => "R",
+        0x53 => "S",
+        0x54 => "T",
+        0x55 => "U",
+        0x56 => "V",
+        0x57 => "W",
+        0x58 => "X",
+        0x59 => "Y",
+        0x5A => "Z",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         _ => "Tecla",
     }
 }

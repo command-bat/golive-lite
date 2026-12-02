@@ -141,6 +141,7 @@ pub struct MicState {
     pub vad_threshold_bits: Arc<AtomicU32>,
     pub push_to_talk: Arc<AtomicBool>,
     pub ptt_vk: Arc<AtomicU32>,
+    pub noise_suppression_enabled: Arc<AtomicBool>,
     /// Relogio monotonico de frames (20 ms cada) preservado entre reinicios de dispositivo.
     pub frame_seq_clock: Arc<AtomicU64>,
     #[cfg(feature = "mod_gravacao")]
@@ -162,6 +163,7 @@ impl Default for MicState {
             vad_threshold_bits: Arc::new(AtomicU32::new(0.004f32.to_bits())),
             push_to_talk: Arc::new(AtomicBool::new(false)),
             ptt_vk: Arc::new(AtomicU32::new(0x56)),
+            noise_suppression_enabled: Arc::new(AtomicBool::new(true)),
             frame_seq_clock: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "mod_gravacao")]
             record_active: Arc::new(AtomicBool::new(false)),
@@ -184,6 +186,11 @@ impl MicState {
     pub fn set_vad_threshold(&self, thresh: f32) {
         self.vad_threshold_bits
             .store(thresh.clamp(0.001, 0.25).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_noise_suppression(&self, enabled: bool) {
+        self.noise_suppression_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -384,8 +391,9 @@ fn process_cpal_chunk(
     };
     let gain = f32::from_bits(state.gain_bits.load(Ordering::Relaxed));
     let vad_thresh = f32::from_bits(state.vad_threshold_bits.load(Ordering::Relaxed));
+    let noise_suppression = state.noise_suppression_enabled.load(Ordering::Relaxed);
 
-    let speaking_now = proc.process_interleaved_f32(
+    let speaking_now = proc.process_interleaved_f32_with_ns(
         data,
         Instant::now(),
         enabled,
@@ -393,6 +401,7 @@ fn process_cpal_chunk(
         ptt_active,
         gain,
         vad_thresh,
+        noise_suppression,
         |frame| {
             #[cfg(feature = "mod_gravacao")]
             if state.record_active.load(Ordering::Relaxed) {
@@ -453,6 +462,10 @@ pub struct MicAudioProcessor {
     has_prev: bool,
     hpf_prev_x: f32,
     hpf_prev_y: f32,
+    noise_floor_rms: f32,
+    ns_lp_state: f32,
+    ns_gain: f32,
+    ns_hiss_blend: f32,
     accum: [i16; AUDIO_FRAME_SAMPLES],
     accum_len: usize,
     preroll: [[i16; AUDIO_FRAME_SAMPLES]; PREROLL_FRAMES],
@@ -478,6 +491,10 @@ impl MicAudioProcessor {
             has_prev: false,
             hpf_prev_x: 0.0,
             hpf_prev_y: 0.0,
+            noise_floor_rms: 0.0025,
+            ns_lp_state: 0.0,
+            ns_gain: 1.0,
+            ns_hiss_blend: 1.0,
             accum: [0i16; AUDIO_FRAME_SAMPLES],
             accum_len: 0,
             preroll: [[0i16; AUDIO_FRAME_SAMPLES]; PREROLL_FRAMES],
@@ -552,12 +569,72 @@ impl MicAudioProcessor {
         true
     }
 
+    /// Supressor de ruido zero-alloc em tempo real: estima piso estacionario,
+    /// atenua chiado agudo (> 3.8 kHz) e aplica soft-gate suave sem cortar ataques de fala.
+    fn apply_noise_suppression_frame(&mut self) {
+        const LP_ALPHA: f32 = 0.39; // ~3.8 kHz @ 48 kHz
+        let mut sum_sq = 0.0f64;
+        let mut low_sq = 0.0f64;
+        let mut high_sq = 0.0f64;
+        let mut probe_lp = 0.0_f32;
+        for &s in self.accum.iter() {
+            let f = s as f64 / 32768.0;
+            sum_sq += f * f;
+            probe_lp += LP_ALPHA * ((f as f32) - probe_lp);
+            let hi = (f as f32) - probe_lp;
+            low_sq += (probe_lp as f64) * (probe_lp as f64);
+            high_sq += (hi as f64) * (hi as f64);
+        }
+        let n = AUDIO_FRAME_SAMPLES as f64;
+        let rms = (sum_sq / n).sqrt() as f32;
+        let low_rms = (low_sq / n).sqrt() as f32;
+        let high_rms = (high_sq / n).sqrt() as f32;
+
+        if rms < self.noise_floor_rms {
+            self.noise_floor_rms = (0.25 * rms + 0.75 * self.noise_floor_rms).clamp(0.0004, 0.05);
+        } else if rms < 0.035 && high_rms >= low_rms * 0.7 {
+            // Ruido estacionario com predominio agudo (chiado/ventoinha): acompanha piso mais rapido
+            self.noise_floor_rms = (0.18 * rms + 0.82 * self.noise_floor_rms).clamp(0.0004, 0.05);
+        } else if rms < self.noise_floor_rms * 2.5 {
+            self.noise_floor_rms = (0.04 * rms + 0.96 * self.noise_floor_rms).clamp(0.0004, 0.05);
+        }
+
+        let snr = rms / self.noise_floor_rms.max(0.0004);
+        let (target_gain, target_hiss) = if snr >= 2.6 {
+            (1.0_f32, 1.0_f32)
+        } else if snr <= 1.3 {
+            (0.06_f32, 0.22_f32)
+        } else {
+            let t = ((snr - 1.3) / (2.6 - 1.3)).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            (0.06 + 0.94 * smooth, 0.22 + 0.78 * smooth)
+        };
+
+        for sample in self.accum.iter_mut() {
+            let x = *sample as f32;
+            self.ns_lp_state += LP_ALPHA * (x - self.ns_lp_state);
+            let low = self.ns_lp_state;
+            let high = x - low;
+
+            if target_gain > self.ns_gain {
+                self.ns_gain += (target_gain - self.ns_gain) * 0.028;
+            } else {
+                self.ns_gain += (target_gain - self.ns_gain) * 0.0035;
+            }
+            self.ns_hiss_blend += (target_hiss - self.ns_hiss_blend) * 0.015;
+
+            let cleaned = (low + high * self.ns_hiss_blend) * self.ns_gain;
+            *sample = cleaned.clamp(-32767.0, 32767.0).round() as i16;
+        }
+    }
+
     fn on_frame_ready(
         &mut self,
         enabled: bool,
         push_to_talk: bool,
         ptt_active: bool,
         vad_thresh: f32,
+        noise_suppression: bool,
         mut emit: impl FnMut(CapturedAudioFrame),
     ) {
         let seq = self.frame_seq;
@@ -569,6 +646,13 @@ impl MicAudioProcessor {
             self.preroll_len = 0;
             self.force_talkspurt_marker = true;
             return;
+        }
+
+        if noise_suppression {
+            self.apply_noise_suppression_frame();
+        } else {
+            self.ns_gain = 1.0;
+            self.ns_hiss_blend = 1.0;
         }
 
         if push_to_talk {
@@ -673,6 +757,32 @@ impl MicAudioProcessor {
         ptt_active: bool,
         gain: f32,
         vad_thresh: f32,
+        emit: impl FnMut(CapturedAudioFrame),
+    ) -> bool {
+        self.process_interleaved_f32_with_ns(
+            data,
+            now,
+            enabled,
+            push_to_talk,
+            ptt_active,
+            gain,
+            vad_thresh,
+            false,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_interleaved_f32_with_ns(
+        &mut self,
+        data: &[f32],
+        now: Instant,
+        enabled: bool,
+        push_to_talk: bool,
+        ptt_active: bool,
+        gain: f32,
+        vad_thresh: f32,
+        noise_suppression: bool,
         mut emit: impl FnMut(CapturedAudioFrame),
     ) -> bool {
         if let Some(prev_t) = self.last_callback_at {
@@ -711,7 +821,14 @@ impl MicAudioProcessor {
                 self.accum_len += 1;
                 if self.accum_len >= AUDIO_FRAME_SAMPLES {
                     self.accum_len = 0;
-                    self.on_frame_ready(enabled, push_to_talk, ptt_active, vad_thresh, &mut emit);
+                    self.on_frame_ready(
+                        enabled,
+                        push_to_talk,
+                        ptt_active,
+                        vad_thresh,
+                        noise_suppression,
+                        &mut emit,
+                    );
                 }
             }
         } else {
@@ -742,7 +859,14 @@ impl MicAudioProcessor {
                 self.accum_len += 1;
                 if self.accum_len >= AUDIO_FRAME_SAMPLES {
                     self.accum_len = 0;
-                    self.on_frame_ready(enabled, push_to_talk, ptt_active, vad_thresh, &mut emit);
+                    self.on_frame_ready(
+                        enabled,
+                        push_to_talk,
+                        ptt_active,
+                        vad_thresh,
+                        noise_suppression,
+                        &mut emit,
+                    );
                 }
                 self.phase += self.step;
             }
@@ -1002,5 +1126,72 @@ mod tests {
         assert_eq!(emitted.len(), 4);
         assert_eq!(emitted[3].frame_seq, 8);
         assert!(emitted[3].talkspurt_start);
+    }
+
+    #[test]
+    fn test_noise_suppression_attenuates_stationary_noise_and_keeps_voice() {
+        let mut proc = MicAudioProcessor::new(48_000, 1, 0);
+        let base_t = Instant::now();
+        let noise_frame: Vec<f32> = (0..960)
+            .map(|i| {
+                // Ruido agudo estacionario de baixa amplitude (~0.015)
+                let hf = ((i as f32) * 2.0 * std::f32::consts::PI * 6500.0 / 48_000.0).sin();
+                hf * 0.015
+            })
+            .collect();
+        let voice_frame: Vec<f32> = (0..960)
+            .map(|i| {
+                // Fala simulada em 300 Hz (~0.25)
+                ((i as f32) * 2.0 * std::f32::consts::PI * 300.0 / 48_000.0).sin() * 0.25
+            })
+            .collect();
+
+        let mut last_noise_rms = 0.0_f64;
+        for s in 0..25u64 {
+            let mut last = Vec::new();
+            proc.process_interleaved_f32_with_ns(
+                &noise_frame,
+                base_t + Duration::from_millis(s * 20),
+                true,
+                true,
+                true,
+                1.0,
+                0.001,
+                true,
+                |f| last = f.samples.to_vec(),
+            );
+            if s == 24 && !last.is_empty() {
+                let sum: f64 = last.iter().map(|&v| (v as f64 / 32768.0).powi(2)).sum();
+                last_noise_rms = (sum / (last.len() as f64)).sqrt();
+            }
+        }
+        assert!(
+            last_noise_rms < 0.003,
+            "Ruido estacionario deveria ser atenuado (< 0.003), obtido {last_noise_rms}"
+        );
+
+        let mut voice_samples = Vec::new();
+        for s in 25..29u64 {
+            proc.process_interleaved_f32_with_ns(
+                &voice_frame,
+                base_t + Duration::from_millis(s * 20),
+                true,
+                true,
+                true,
+                1.0,
+                0.001,
+                true,
+                |f| voice_samples = f.samples.to_vec(),
+            );
+        }
+        let v_sum: f64 = voice_samples
+            .iter()
+            .map(|&v| (v as f64 / 32768.0).powi(2))
+            .sum();
+        let voice_rms = (v_sum / (voice_samples.len() as f64)).sqrt();
+        assert!(
+            voice_rms > 0.10,
+            "Sinal de voz 300 Hz deveria passar preservado (> 0.10), obtido {voice_rms}"
+        );
     }
 }

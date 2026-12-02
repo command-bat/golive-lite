@@ -196,12 +196,17 @@ fn render_account(
         if loading {
             render_skeleton(ui, w, uid, close, open_site);
         } else {
+            let err_detail = app.profile_mod.as_ref().and_then(|p| p.profile_error.clone());
             // `rounded-xl border p-6 text-center`, "Não foi possível encontrar esse perfil."
             card_frame(ui, Rounding::same(12.0), |ui| {
                 ui.set_width(w - 2.0);
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Não foi possível encontrar esse perfil.").size(14.0).font(medium(14.0)).color(ZINC_300));
+                    if let Some(ref err) = err_detail {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(11.5).color(ZINC_400));
+                    }
                 });
                 ui.add_space(24.0);
             });
@@ -1000,8 +1005,7 @@ fn render_social_actions(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, uid: &str, 
         if !blocked && app.has_modification(crate::config::MOD_MENSAGENS) {
             let tok = app.config.account_token.clone();
             if social_button(ui, "Mensagem", ("md_chat_bubble_outline", svg_icon::MD_CHAT_BUBBLE_OUTLINE), SocialStyle::Outline, false) {
-                let dm = app.dm_mod.get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
-                dm.open_dm_with(uid, display_name, tok.clone(), &ctx);
+                app.open_dm_thread_route(uid, display_name, &ctx);
             }
             if social_button(ui, "Ligar", ("md_call", svg_icon::MD_CALL), SocialStyle::Call, false) {
                 let dm = app.dm_mod.get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));

@@ -373,26 +373,41 @@ pub fn hide_main_window_win32() {
 }
 
 /// Liga ou desliga a protecao anti-captura (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`)
-/// nas janelas visiveis do processo atual. Sem efeito se o estado nao mudou.
+/// nas janelas do processo atual. Reaplica se novas janelas forem criadas enquanto ativo.
 pub fn set_window_capture_protection(enabled: bool) {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     static CAPTURE_PROTECTED_ACTIVE: AtomicBool = AtomicBool::new(false);
-    if CAPTURE_PROTECTED_ACTIVE.swap(enabled, Ordering::AcqRel) == enabled {
+    static PROTECTED_WND_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    let was_active = CAPTURE_PROTECTED_ACTIVE.swap(enabled, Ordering::AcqRel);
+    if !enabled && !was_active {
         return;
+    }
+    if enabled && was_active {
+        // Só reaplica se a contagem de janelas mudou (ex.: abriu popup/viewport) ou a cada ~2s no máximo?
+        // Contagem via EnumThread/EnumWindows é leve, mas evitamos chamadas redundantes verificando um contador simples.
+        static TICK_DIV: AtomicUsize = AtomicUsize::new(0);
+        let t = TICK_DIV.fetch_add(1, Ordering::Relaxed);
+        if t % 60 != 0 {
+            return;
+        }
+    } else {
+        PROTECTED_WND_COUNT.store(0, Ordering::Relaxed);
     }
 
     struct EnumCtx {
         target_pid: u32,
         affinity: u32,
+        applied: usize,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: isize, l_param: isize) -> i32 {
         const WDA_MONITOR: u32 = 0x0000_0001;
         const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-        let ctx = &*(l_param as *const EnumCtx);
+        let ctx = &mut *(l_param as *mut EnumCtx);
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.target_pid && IsWindowVisible(hwnd) != 0 {
+        if pid == ctx.target_pid {
             let mut cls_buf = [0u16; 64];
             let len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
             let cls = if len > 0 {
@@ -405,6 +420,7 @@ pub fn set_window_capture_protection(enabled: bool) {
                 if ok == 0 && ctx.affinity == WDA_EXCLUDEFROMCAPTURE {
                     let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
                 }
+                ctx.applied += 1;
             }
         }
         1
@@ -412,12 +428,16 @@ pub fn set_window_capture_protection(enabled: bool) {
 
     const WDA_NONE: u32 = 0x0000_0000;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-    let ctx = EnumCtx {
+    let mut ctx = EnumCtx {
         target_pid: std::process::id(),
         affinity: if enabled { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        applied: 0,
     };
     unsafe {
-        let _ = EnumWindows(enum_proc, (&ctx as *const EnumCtx) as isize);
+        let _ = EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
+    }
+    if enabled {
+        PROTECTED_WND_COUNT.store(ctx.applied, Ordering::Relaxed);
     }
 }
 

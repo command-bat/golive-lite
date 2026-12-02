@@ -47,6 +47,7 @@ pub enum SignalingCommand {
     JoinRoom {
         room: String,
         confirm_device: bool,
+        streamer_mode: bool,
     },
     ConfirmDeviceJoin,
     LeaveRoom,
@@ -67,6 +68,9 @@ pub enum SignalingCommand {
         camera: bool,
         screens: usize,
         cameras: usize,
+        files: Vec<Value>,
+        camera_effects: bool,
+        phone_camera: bool,
     },
     SendSignal {
         to: String,
@@ -193,6 +197,7 @@ pub enum SignalingEvent {
         id: String,
         sharing: bool,
         screen: Option<bool>,
+        screens: Option<usize>,
         camera: Option<bool>,
         files: Vec<crate::net::protocol::SharedFile>,
         ad_paused: bool,
@@ -219,7 +224,12 @@ pub enum SignalingEvent {
         playing: bool,
         position_seconds: f64,
         playback_rate: f64,
+        playlist_index: Option<u32>,
         updated_at: u64,
+    },
+    VideoSourceControlMode {
+        id: String,
+        control_mode: String,
     },
     MusicChanged(Option<MusicSource>),
     MusicState {
@@ -252,7 +262,6 @@ pub enum SignalingEvent {
     GroupEvent(Value),
     #[cfg(feature = "mod_temas")]
     ThemeLiked(Value),
-    #[cfg(feature = "mod_loja")]
     StoreGiftEvent(Value),
     #[cfg(feature = "mod_gravacao")]
     RecordingNotice {
@@ -298,6 +307,7 @@ struct SessionState {
     device_id: String,
     desired_room: Option<String>,
     confirmed_device: bool,
+    streamer_mode: bool,
     captcha_pass: Option<String>,
     registered_once: bool,
     should_run: bool,
@@ -308,6 +318,9 @@ struct SessionState {
     sharing_camera: bool,
     screens_count: usize,
     cameras_count: usize,
+    sharing_files: Vec<Value>,
+    sharing_camera_effects: bool,
+    sharing_phone_camera: bool,
     enable_tools_mod: bool,
     enable_perms_mod: bool,
     lite_mods: Vec<String>,
@@ -324,6 +337,7 @@ impl SessionState {
             device_id: String::new(),
             desired_room: None,
             confirmed_device: false,
+            streamer_mode: false,
             captcha_pass: None,
             registered_once: false,
             should_run: false,
@@ -334,6 +348,9 @@ impl SessionState {
             sharing_camera: false,
             screens_count: 0,
             cameras_count: 0,
+            sharing_files: Vec::new(),
+            sharing_camera_effects: false,
+            sharing_phone_camera: false,
             enable_tools_mod,
             enable_perms_mod,
             lite_mods: read_installed_modifications(),
@@ -494,28 +511,33 @@ pub fn spawn_signaling_actor(
                                     let _ = ws_write.send(Message::Text(reg.to_string())).await;
                                 }
                             }
-                            SignalingCommand::JoinRoom { room, confirm_device } => {
+                            SignalingCommand::JoinRoom { room, confirm_device, streamer_mode } => {
                                 session.desired_room = Some(room.clone());
                                 session.confirmed_device = confirm_device;
+                                session.streamer_mode = streamer_mode;
                                 if session.registered_once {
-                                    let msg = build_join_payload(&room, confirm_device, session.captcha_pass.as_deref());
+                                    let msg = build_join_payload(&room, confirm_device, session.captcha_pass.as_deref(), streamer_mode);
                                     let _ = ws_write.send(Message::Text(msg.to_string())).await;
                                 }
                             }
                             SignalingCommand::ConfirmDeviceJoin => {
                                 session.confirmed_device = true;
                                 if let Some(room) = session.desired_room.clone() {
-                                    let msg = build_join_payload(&room, true, session.captcha_pass.as_deref());
+                                    let msg = build_join_payload(&room, true, session.captcha_pass.as_deref(), session.streamer_mode);
                                     let _ = ws_write.send(Message::Text(msg.to_string())).await;
                                 }
                             }
                             SignalingCommand::LeaveRoom => {
                                 session.desired_room = None;
                                 session.confirmed_device = false;
+                                session.streamer_mode = false;
                                 session.sharing_screen = false;
                                 session.sharing_camera = false;
                                 session.screens_count = 0;
                                 session.cameras_count = 0;
+                                session.sharing_files.clear();
+                                session.sharing_camera_effects = false;
+                                session.sharing_phone_camera = false;
                                 let _ = ws_write.send(Message::Text(json!({ "type": "leave" }).to_string())).await;
                             }
                             SignalingCommand::SendChat { text, reply_to } => {
@@ -558,12 +580,15 @@ pub fn spawn_signaling_actor(
                                 session.mics_muted = muted;
                                 let _ = ws_write.send(Message::Text(json!({ "type": "mics-muted", "muted": muted }).to_string())).await;
                             }
-                            SignalingCommand::SetSharing { screen, camera, screens, cameras } => {
+                            SignalingCommand::SetSharing { screen, camera, screens, cameras, files, camera_effects, phone_camera } => {
                                 session.sharing_screen = screen;
                                 session.sharing_camera = camera;
                                 session.screens_count = screens;
                                 session.cameras_count = cameras;
-                                let payload = build_sharing_payload(screen, camera, screens, cameras);
+                                session.sharing_files = files.clone();
+                                session.sharing_camera_effects = camera_effects;
+                                session.sharing_phone_camera = phone_camera;
+                                let payload = build_sharing_payload(screen, camera, screens, cameras, &files, camera_effects, phone_camera);
                                 let _ = ws_write.send(Message::Text(payload.to_string())).await;
                             }
                             SignalingCommand::SendSignal { to, data } => {
@@ -751,9 +776,11 @@ fn handle_pre_connect_cmd(cmd: SignalingCommand, session: &mut SessionState) {
         SignalingCommand::JoinRoom {
             room,
             confirm_device,
+            streamer_mode,
         } => {
             session.desired_room = Some(room);
             session.confirmed_device = confirm_device;
+            session.streamer_mode = streamer_mode;
         }
         SignalingCommand::LeaveRoom => {
             session.desired_room = None;
@@ -812,9 +839,10 @@ async fn wait_reconnect_or_cmd(
                         session.should_run = true;
                         return true;
                     }
-                    SignalingCommand::JoinRoom { room, confirm_device } => {
+                    SignalingCommand::JoinRoom { room, confirm_device, streamer_mode } => {
                         session.desired_room = Some(room);
                         session.confirmed_device = confirm_device;
+                        session.streamer_mode = streamer_mode;
                     }
                     SignalingCommand::LeaveRoom => {
                         session.desired_room = None;
@@ -857,13 +885,13 @@ fn build_register_payload(session: &SessionState) -> Value {
     })
 }
 
-fn build_join_payload(room: &str, confirm_device: bool, captcha_pass: Option<&str>) -> Value {
+fn build_join_payload(room: &str, confirm_device: bool, captcha_pass: Option<&str>, streamer_mode: bool) -> Value {
     let mut payload = json!({
         "type": "join",
         "room": room,
         "turnstileToken": null,
         "confirmDevice": confirm_device,
-        "streamerMode": false,
+        "streamerMode": streamer_mode,
     });
     if let Some(pass) = captcha_pass {
         payload["captchaPass"] = Value::String(pass.to_string());
@@ -871,15 +899,23 @@ fn build_join_payload(room: &str, confirm_device: bool, captcha_pass: Option<&st
     payload
 }
 
-fn build_sharing_payload(screen: bool, camera: bool, screens: usize, cameras: usize) -> Value {
+fn build_sharing_payload(
+    screen: bool,
+    camera: bool,
+    screens: usize,
+    cameras: usize,
+    files: &[Value],
+    camera_effects: bool,
+    phone_camera: bool,
+) -> Value {
     json!({
         "type": "sharing",
-        "sharing": screen || camera,
+        "sharing": screen || camera || !files.is_empty(),
         "screen": screen,
         "camera": camera,
-        "files": [],
-        "cameraEffects": false,
-        "phoneCamera": false,
+        "files": files,
+        "cameraEffects": camera_effects,
+        "phoneCamera": phone_camera,
         "screens": if screen { screens.max(1) } else { 0 },
         "cameras": if camera { cameras.max(1) } else { 0 },
     })
@@ -953,12 +989,14 @@ fn handle_server_message(
                             room,
                             session.confirmed_device,
                             session.captcha_pass.as_deref(),
+                            session.streamer_mode,
                         )
                     } else {
                         build_join_payload(
                             room,
                             session.confirmed_device,
                             session.captcha_pass.as_deref(),
+                            session.streamer_mode,
                         )
                     });
                 }
@@ -1086,7 +1124,7 @@ fn handle_server_message(
             let capture_watermark = msg
                 .get("captureWatermark")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(capture_protected);
             let permissions = RoomPermissions::from_json(msg.get("permissions"));
             let room_theme = msg
                 .get("theme")
@@ -1171,6 +1209,10 @@ fn handle_server_message(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let screen = msg.get("screen").and_then(|v| v.as_bool());
+                let screens = msg
+                    .get("screens")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 let camera = msg.get("camera").and_then(|v| v.as_bool());
                 let files = msg
                     .get("files")
@@ -1184,6 +1226,7 @@ fn handle_server_message(
                     id: id.to_string(),
                     sharing,
                     screen,
+                    screens,
                     camera,
                     files,
                     ad_paused,
@@ -1263,6 +1306,21 @@ fn handle_server_message(
             }
             None
         }
+        "video-source-control-mode" => {
+            if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
+                let mode = msg
+                    .get("controlMode")
+                    .and_then(|v| v.as_str())
+                    .map(|m| if m == "anyone" { "anyone" } else { "owner" })
+                    .unwrap_or("owner")
+                    .to_string();
+                emit(SignalingEvent::VideoSourceControlMode {
+                    id: id.to_string(),
+                    control_mode: mode,
+                });
+            }
+            None
+        }
         "video-source-state" => {
             if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                 emit(SignalingEvent::VideoSourceState {
@@ -1276,6 +1334,10 @@ fn handle_server_message(
                         .get("playbackRate")
                         .and_then(|v| v.as_f64())
                         .unwrap_or(1.0),
+                    playlist_index: msg
+                        .get("playlistIndex")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
                     updated_at: msg
                         .get("updatedAt")
                         .and_then(|v| v.as_u64())
@@ -1339,7 +1401,7 @@ fn handle_server_message(
             let capture_watermark = msg
                 .get("captureWatermark")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(capture_protected);
             let permissions = RoomPermissions::from_json(msg.get("permissions"));
             let room_theme = msg
                 .get("theme")
@@ -1536,7 +1598,6 @@ fn handle_server_message(
             None
         }
         "premium-gift" | "premium-gift-redeemed" => {
-            #[cfg(feature = "mod_loja")]
             emit(SignalingEvent::StoreGiftEvent(msg.clone()));
             None
         }

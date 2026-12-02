@@ -624,11 +624,17 @@ fn render_hero_monitor(ui: &mut egui::Ui, top_title: &str, top_screens: u32) {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.add_space(6.0);
-                            ui.label(RichText::new("240 FPS").size(13.0).semibold().color(TEXT_PRIMARY));
-                            ui.label(
-                                RichText::new(format!("{top_screens} telas ao mesmo tempo"))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
+                            ui.add(
+                                egui::Label::new(RichText::new("240 FPS").size(13.0).semibold().color(TEXT_PRIMARY))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{top_screens} telas ao mesmo tempo"))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                     });

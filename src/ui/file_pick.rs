@@ -46,11 +46,25 @@ const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 
 /// Abre o seletor (varios arquivos) e espera a escolha. Chame fora da thread da interface.
 pub fn pick_files_blocking(title: &str) -> Vec<PathBuf> {
+    pick_files_with_filter_blocking(title, "Todos os arquivos", "*.*")
+}
+
+/// Abre o seletor com filtro específico (`*.png;*.jpg...`) e opção de todos os arquivos.
+pub fn pick_files_with_filter_blocking(
+    title: &str,
+    filter_label: &str,
+    filter_pattern: &str,
+) -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     unsafe {
         let mut buf = vec![0u16; 32 * 1024];
         let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let filter: Vec<u16> = "Todos os arquivos\0*.*\0\0".encode_utf16().collect();
+        let filter_str = if filter_pattern == "*.*" {
+            format!("{filter_label}\0*.*\0\0")
+        } else {
+            format!("{filter_label}\0{filter_pattern}\0Todos os arquivos\0*.*\0\0")
+        };
+        let filter: Vec<u16> = filter_str.encode_utf16().collect();
         let mut ofn: OpenFileNameW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OpenFileNameW>() as u32;
         ofn.lpstrFilter = filter.as_ptr();
@@ -75,7 +89,7 @@ pub fn pick_files_blocking(title: &str) -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = title;
+        let _ = (title, filter_label, filter_pattern);
         Vec::new()
     }
 }

@@ -37,6 +37,8 @@ use crate::ui::theme::{
     EMERALD, EMERALD_BRIGHT, GOLD, RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::top_banners::render_top_warns;
+#[cfg(feature = "mod_midia_sala")]
+use crate::ui::video_tile::{MediaTransportAction, MediaTransportView};
 use crate::ui::video_tile::{
     fit_aspect, paint_video_texture_transformed, render_video_tile, VideoTileViewModel,
 };
@@ -117,12 +119,19 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
 
                 let room_name = app.current_room.clone().unwrap_or_default();
                 let is_priv = is_private_room_handle(&room_name);
+                let streamer_mask = app.is_streamer_mode_active();
                 if let Some((name, code)) = split_private_room_handle(&room_name) {
                     ui.label(RichText::new(name).size(18.0).semibold().color(ZINC_50));
-                    ui.label(RichText::new(code).size(12.0).color(TEXT_MUTED));
+                    let shown_code = if streamer_mask { "••••••" } else { code };
+                    ui.label(RichText::new(shown_code).size(12.0).color(TEXT_MUTED));
                 } else {
+                    let shown_title = if streamer_mask && is_priv {
+                        "Sala privada".to_string()
+                    } else {
+                        room_name.clone()
+                    };
                     ui.label(
-                        RichText::new(room_name.clone())
+                        RichText::new(shown_title)
                             .size(18.0)
                             .semibold()
                             .color(ZINC_50),
@@ -284,7 +293,10 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     crate::ui::home_view::render_home_login_modal(app, ctx);
     render_mic_popover(app, ctx);
     render_speaker_popover(app, ctx);
+    render_camera_popover(app, ctx);
     render_share_picker_modal(app, ctx);
+    #[cfg(feature = "mod_midia_sala")]
+    render_embed_watch_warning_modal(app, ctx);
     render_stream_quality_modal(app, ctx);
     render_app_system_modal(app, ctx);
     render_user_settings_modal(app, ctx);
@@ -296,6 +308,8 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     render_room_tools_modal(app, ctx);
     #[cfg(feature = "mod_ferramentas")]
     crate::ui::room_tools_modal::render_annotate_dock(app, ctx);
+    #[cfg(feature = "mod_atalhos")]
+    crate::ui::shortcuts_modal::render_quick_bind_popover(app, ctx);
 
     #[cfg(feature = "mod_grupos")]
     if app.has_modification(crate::config::MOD_GRUPOS) {
@@ -884,9 +898,51 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                 app.send_gif(gif_url, r_to);
                                 app.chat_reply_to = None;
                             }
-                            if act.pick_files {
+                            if let Some(kind) = act.pick_kind {
+                                use crate::ui::chat_panel::ChatPickKind;
+                                match kind {
+                                    ChatPickKind::Image => {
+                                        if let Some(ref mut ca) = app.chat_adv {
+                                            ca.start_pick_files_filtered(
+                                                "Selecionar imagem",
+                                                "Imagens (PNG, JPG, GIF, WEBP)",
+                                                "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp",
+                                                ctx,
+                                            );
+                                        }
+                                    }
+                                    ChatPickKind::TakePhoto => {
+                                        let cam_active = app.camera_active;
+                                        let cam_idx = app.config.selected_camera_index;
+                                        if let Some(ref mut ca) = app.chat_adv {
+                                            ca.open_photo_modal(cam_active, cam_idx, ctx);
+                                        }
+                                    }
+                                    ChatPickKind::Video => {
+                                        if let Some(ref mut ca) = app.chat_adv {
+                                            ca.start_pick_files_filtered(
+                                                "Selecionar vídeo (até 200 MB)",
+                                                "Vídeos (MP4, WEBM, MOV, MKV)",
+                                                "*.mp4;*.webm;*.mov;*.mkv;*.avi;*.m4v",
+                                                ctx,
+                                            );
+                                        }
+                                    }
+                                    ChatPickKind::AnyFile => {
+                                        if let Some(ref mut ca) = app.chat_adv {
+                                            ca.start_pick_files_filtered(
+                                                "Anexar arquivo (até 200 MB)",
+                                                "Todos os arquivos",
+                                                "*.*",
+                                                ctx,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if act.paste_clipboard {
                                 if let Some(ref mut ca) = app.chat_adv {
-                                    ca.start_pick_files(ctx);
+                                    ca.try_paste_clipboard(ctx);
                                 }
                             }
                             if let Some((caption, r_to)) = act.send_media {
@@ -1029,7 +1085,34 @@ pub fn render_room_view(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     }
                 }
 
+                #[cfg(feature = "mod_midia_sala")]
+                if let Some(err) = app.embed_player_error.clone() {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(50, 20, 22))
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(err).size(11.5).color(TEXT_PRIMARY));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Fechar").clicked() {
+                                        app.embed_player_error = None;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
+                #[cfg(feature = "mod_midia_sala")]
+                check_in_app_embed_alive(app);
+
                 if tiles.is_empty() {
+                    #[cfg(feature = "mod_midia_sala")]
+                    if let Some(ref mut ep) = app.embed_player {
+                        ep.sync_to_rect([0, 0, 64, 64], false);
+                    }
                     render_empty_stage_card(app, ui, ctx);
                 } else {
                     render_tile_stage_or_grid(app, ui, &tiles);
@@ -1380,11 +1463,8 @@ fn render_participant_context_menu(
                                 if render_participant_menu_btn(ui, "Enviar mensagem", TEXT_PRIMARY, Some(icons::paint_chat_bubble)) {
                                     app.participant_menu_peer_id = None;
                                     app.participant_menu_pos = None;
-                                    let tok = app.config.account_token.clone();
                                     let ctx2 = ctx.clone();
-                                    app.dm_mod
-                                        .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
-                                        .open_dm_with(&uid, &raw_name, tok, &ctx2);
+                                    app.open_dm_thread_route(&uid, &raw_name, &ctx2);
                                 }
                             }
                         }
@@ -1704,7 +1784,12 @@ fn render_empty_stage_card(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egu
                 ui.painter()
                     .hline(div.x_range(), div.center().y, Stroke::new(1.0_f32, BORDER_SUBTLE));
                 ui.add_space(16.0);
-                let invite_url = app.room_invite_url();
+                let streamer_mask = app.is_streamer_mode_active();
+                let invite_url = if streamer_mask {
+                    "Modo Streamer: link oculto na tela".to_string()
+                } else {
+                    app.room_invite_url()
+                };
                 let copied_now = app.room_link_copied_until_ms > now_epoch_ms();
                 ui.allocate_ui_with_layout(Vec2::new(block_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
@@ -1839,19 +1924,30 @@ fn render_bottom_call_dock(
 
                     // 1. Microfone: [v | mic]
                     let mic_on = app.mic.state.enabled.load(Ordering::Relaxed);
-                    let (mic_arrow, mic_main) = render_split_dock_pill(
+                    let (mic_arrow, mic_main, mic_rc) = render_split_dock_pill(
                         ui,
                         dock_tone(mic_on),
                         Stroke::NONE,
                         "Ajustes do microfone",
-                        if mic_on { "Silenciar microfone" } else { "Ativar microfone" },
+                        if mic_on { "Silenciar microfone (clique direito: atalho)" } else { "Ativar microfone (clique direito: atalho)" },
                         |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
                         |p, c| icons::paint_mic(p, c, 18.0, Color32::WHITE, !mic_on),
                         true,
                     );
+                    if let Some(pos) = mic_rc {
+                        #[cfg(feature = "mod_atalhos")]
+                        if app.has_modification(crate::config::MOD_ATALHOS) {
+                            let st = app.shortcuts_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                            });
+                            st.quick_bind_action = Some((crate::ui::shortcuts_modal::ShortcutAction::ToggleMute, pos));
+                        }
+                        let _ = pos;
+                    }
                     if mic_arrow {
                         app.show_mic_popover = !app.show_mic_popover;
                         app.show_speaker_popover = false;
+                        app.show_camera_popover = false;
                         if app.show_mic_popover {
                             app.cached_mic_devices = MicCapture::list_input_devices();
                         }
@@ -1862,19 +1958,30 @@ fn render_bottom_call_dock(
 
                     // 2. Som da sala: [v | fone]
                     let deaf = app.mixer.deafened.load(Ordering::Relaxed);
-                    let (aud_arrow, aud_main) = render_split_dock_pill(
+                    let (aud_arrow, aud_main, aud_rc) = render_split_dock_pill(
                         ui,
                         dock_tone(!deaf),
                         Stroke::NONE,
                         "Dispositivo de saída",
-                        if deaf { "Ativar o som da sala" } else { "Desativar o som da sala" },
+                        if deaf { "Ativar o som da sala (clique direito: atalho)" } else { "Desativar o som da sala (clique direito: atalho)" },
                         |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
                         |p, c| icons::paint_headphones(p, c, 18.0, Color32::WHITE, deaf),
                         true,
                     );
+                    if let Some(pos) = aud_rc {
+                        #[cfg(feature = "mod_atalhos")]
+                        if app.has_modification(crate::config::MOD_ATALHOS) {
+                            let st = app.shortcuts_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                            });
+                            st.quick_bind_action = Some((crate::ui::shortcuts_modal::ShortcutAction::ToggleDeafen, pos));
+                        }
+                        let _ = pos;
+                    }
                     if aud_arrow {
                         app.show_speaker_popover = !app.show_speaker_popover;
                         app.show_mic_popover = false;
+                        app.show_camera_popover = false;
                         if app.show_speaker_popover {
                             app.cached_speaker_devices = AudioMixer::list_output_devices();
                         }
@@ -1892,6 +1999,18 @@ fn render_bottom_call_dock(
                     if active_screens > 0 {
                         let (pill_rect, seg_stop, seg_qual, seg_add) =
                             render_active_screen_triple_pill(ui, active_screens, app.current_plan_tier().max_screens());
+                        if ui.rect_contains_pointer(pill_rect)
+                            && ui.ctx().input(|i| i.pointer.secondary_clicked())
+                        {
+                            #[cfg(feature = "mod_atalhos")]
+                            if app.has_modification(crate::config::MOD_ATALHOS) {
+                                let pos = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(pill_rect.center_top());
+                                let st = app.shortcuts_mod.get_or_insert_with(|| {
+                                    Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                                });
+                                st.quick_bind_action = Some((crate::ui::shortcuts_modal::ShortcutAction::ToggleScreenShare, pos));
+                            }
+                        }
                         if seg_stop {
                             app.show_stop_screens_popover = !app.show_stop_screens_popover;
                         }
@@ -1907,16 +2026,26 @@ fn render_bottom_call_dock(
                         }
                     } else {
                         app.show_stop_screens_popover = false;
-                        let (scr_main, scr_arrow) = render_split_dock_pill(
+                        let (scr_main, scr_arrow, scr_rc) = render_split_dock_pill(
                             ui,
                             if can_screen { DOCK_NEUTRAL } else { Color32::from_rgb(38, 44, 54) },
                             Stroke::NONE,
-                            if can_screen { "Compartilhar tela ou janela" } else { "Tela desativada pelo dono da sala" },
+                            if can_screen { "Compartilhar tela ou janela (clique direito: atalho)" } else { "Tela desativada pelo dono da sala" },
                             "Qualidade da transmissão",
                             |p, c| icons::paint_screen(p, c, 18.0, if can_screen { Color32::WHITE } else { TEXT_MUTED }),
                             |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
                             false,
                         );
+                        if let Some(pos) = scr_rc {
+                            #[cfg(feature = "mod_atalhos")]
+                            if app.has_modification(crate::config::MOD_ATALHOS) {
+                                let st = app.shortcuts_mod.get_or_insert_with(|| {
+                                    Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                                });
+                                st.quick_bind_action = Some((crate::ui::shortcuts_modal::ShortcutAction::ToggleScreenShare, pos));
+                            }
+                            let _ = pos;
+                        }
                         if scr_main && can_screen {
                             app.open_share_picker();
                         }
@@ -1927,18 +2056,33 @@ fn render_bottom_call_dock(
 
                     // 4. Camera: [v | cam] — verde para ligar, vermelho ao vivo.
                     let cam_on = app.camera_active;
-                    let (cam_arrow, cam_main) = render_split_dock_pill(
+                    let (cam_arrow, cam_main, cam_rc) = render_split_dock_pill(
                         ui,
                         if cam_on { RED } else if can_camera { DOCK_NEUTRAL } else { Color32::from_rgb(38, 44, 54) },
                         Stroke::NONE,
-                        "Qualidade de vídeo",
-                        if cam_on { "Parar câmera" } else if can_camera { "Compartilhar câmera" } else { "Câmera desativada pelo dono da sala" },
+                        "Escolher câmera",
+                        if cam_on { "Parar câmera (clique direito: atalho)" } else if can_camera { "Compartilhar câmera (clique direito: atalho)" } else { "Câmera desativada pelo dono da sala" },
                         |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
                         |p, c| icons::paint_camera(p, c, 18.0, if cam_on || can_camera { Color32::WHITE } else { TEXT_MUTED }),
                         true,
                     );
+                    if let Some(pos) = cam_rc {
+                        #[cfg(feature = "mod_atalhos")]
+                        if app.has_modification(crate::config::MOD_ATALHOS) {
+                            let st = app.shortcuts_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                            });
+                            st.quick_bind_action = Some((crate::ui::shortcuts_modal::ShortcutAction::ToggleCamera, pos));
+                        }
+                        let _ = pos;
+                    }
                     if cam_arrow {
-                        app.show_stream_quality_modal = !app.show_stream_quality_modal;
+                        app.show_camera_popover = !app.show_camera_popover;
+                        app.show_mic_popover = false;
+                        app.show_speaker_popover = false;
+                        if app.show_camera_popover {
+                            app.refresh_camera_devices();
+                        }
                     }
                     if cam_main && (cam_on || can_camera) {
                         app.toggle_camera();
@@ -2008,6 +2152,66 @@ fn render_bottom_call_dock(
                                 };
                                 app.room_media_add = Some(Box::new(crate::ui::room_media_add::AddMediaState::new(popup, has_account)));
                             }
+                        }
+                    }
+
+                    #[cfg(feature = "mod_controle_remoto")]
+                    if app.has_modification(MOD_CONTROLE_REMOTO) {
+                        dock_divider(ui);
+                        let (rc_accepting, rc_controlling, rc_requesting) = app
+                            .remote_ctrl_mod
+                            .as_ref()
+                            .map(|rc| {
+                                let ctrl = matches!(
+                                    &rc.role,
+                                    crate::net::remote_ctrl::RemoteControlRole::Controlling { .. }
+                                        | crate::net::remote_ctrl::RemoteControlRole::BeingControlled { .. }
+                                );
+                                let req = matches!(
+                                    &rc.role,
+                                    crate::net::remote_ctrl::RemoteControlRole::Requesting { .. }
+                                        | crate::net::remote_ctrl::RemoteControlRole::Connecting { .. }
+                                );
+                                (rc.accepting_requests, ctrl, req)
+                            })
+                            .unwrap_or((true, false, false));
+                        let (rc_fill, rc_tip) = if rc_controlling {
+                            (RED, "Encerrar controle remoto (Ctrl+Alt+Esc)")
+                        } else if rc_requesting {
+                            (AMBER, "Cancelar pedido de controle remoto")
+                        } else if rc_accepting {
+                            (EMERALD, "Permitir pedidos de controle remoto (ativado — clique para desligar)")
+                        } else {
+                            (DOCK_NEUTRAL, "Permitir pedidos de controle remoto (desligado — clique para ativar)")
+                        };
+                        let (rc_main, rc_arrow, _rc_rc) = render_split_dock_pill(
+                            ui,
+                            rc_fill,
+                            Stroke::NONE,
+                            rc_tip,
+                            "Abrir painel de Controle Remoto e Legendas",
+                            |p, c| icons::paint_remote_mouse(p, c, 18.0, Color32::WHITE),
+                            |p, c| icons::paint_chevron_down(p, c, 10.0, Color32::WHITE),
+                            false,
+                        );
+                        if rc_main {
+                            let sig_tx = app.sig_sender();
+                            let rc = app.remote_ctrl_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
+                            });
+                            if rc_controlling || rc_requesting {
+                                rc.stop_session(&sig_tx);
+                            } else {
+                                let next = !rc.accepting_requests;
+                                rc.accepting_requests = next;
+                                app.send_ws_json(crate::net::remote_ctrl::ws_remote_open(next));
+                            }
+                        }
+                        if rc_arrow {
+                            let rc = app.remote_ctrl_mod.get_or_insert_with(|| {
+                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
+                            });
+                            rc.open = !rc.open;
                         }
                     }
 
@@ -2413,7 +2617,7 @@ fn render_split_dock_pill(
     paint_arrow: impl FnOnce(&egui::Painter, egui::Pos2),
     paint_main: impl FnOnce(&egui::Painter, egui::Pos2),
     narrow_left: bool,
-) -> (bool, bool) {
+) -> (bool, bool, Option<egui::Pos2>) {
     // Igual ao site: botao dividido `rounded-lg`, [seta px-1 | icone p-2] com 36px de altura,
     // separados por `border-black/15` e escurecendo no hover (emerald-700 / red-700).
     let (rect, _) = ui.allocate_exact_size(Vec2::new(DOCK_SPLIT_W, DOCK_H), Sense::hover());
@@ -2437,15 +2641,18 @@ fn render_split_dock_pill(
     paint_arrow(p, left_rect.center());
     paint_main(p, right_rect.center());
 
-    let left_clicked = r_left
+    let r_left = r_left
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(arrow_tooltip)
-        .clicked();
-    let right_clicked = r_right
+        .on_hover_text(arrow_tooltip);
+    let r_right = r_right
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(main_tooltip)
-        .clicked();
-    (left_clicked, right_clicked)
+        .on_hover_text(main_tooltip);
+    let sec_pos = if r_left.secondary_clicked() || r_right.secondary_clicked() {
+        Some(rect.left_top())
+    } else {
+        None
+    };
+    (r_left.clicked(), r_right.clicked(), sec_pos)
 }
 
 /// Botoes da coluna do chat que o site poe acima da conversa (`roomManageRow`): "Tema da sala"
@@ -2884,6 +3091,7 @@ fn render_tile_stage_or_grid(
     }
 
     let mut open_stats_anchor: Option<(MediaTileEntry, egui::Rect)> = None;
+    let mut embed_synced_this_frame = false;
 
     let hyperfocus_idx = app
         .hyperfocus_tile_id
@@ -2927,6 +3135,7 @@ fn render_tile_stage_or_grid(
             stage_fit.size(),
             true,
             &mut open_stats_anchor,
+            &mut embed_synced_this_frame,
         );
 
         if has_strip {
@@ -2961,6 +3170,7 @@ fn render_tile_stage_or_grid(
                                 tsize,
                                 false,
                                 &mut open_stats_anchor,
+                                &mut embed_synced_this_frame,
                             );
                         }
                     });
@@ -3070,6 +3280,7 @@ fn render_tile_stage_or_grid(
                                     centered.size(),
                                     false,
                                     &mut open_stats_anchor,
+                                    &mut embed_synced_this_frame,
                                 );
                             }
                         }
@@ -3077,6 +3288,15 @@ fn render_tile_stage_or_grid(
                 }
             });
     }
+
+    #[cfg(feature = "mod_midia_sala")]
+    if !embed_synced_this_frame {
+        if let Some(ref mut ep) = app.embed_player {
+            ep.sync_to_rect([0, 0, 64, 64], false);
+        }
+    }
+    #[cfg(not(feature = "mod_midia_sala"))]
+    let _ = embed_synced_this_frame;
 
     if let Some((tile, video_rect)) = open_stats_anchor {
         let copied_recently = app.stats_copied_until_ms > now_epoch_ms();
@@ -3215,6 +3435,7 @@ fn render_single_tile_entry(
     size: Vec2,
     is_focused: bool,
     open_stats_anchor: &mut Option<(MediaTileEntry, egui::Rect)>,
+    embed_synced_this_frame: &mut bool,
 ) {
     #[cfg(feature = "mod_ferramentas")]
     if let Some(ref tool_id) = tile.tool_id {
@@ -3228,6 +3449,51 @@ fn render_single_tile_entry(
         );
         return;
     }
+
+    #[cfg(feature = "mod_midia_sala")]
+    let (is_active_embed_tile, embed_status_note) = app
+        .embed_player
+        .as_ref()
+        .filter(|ep| tile.tile_id.strip_prefix("video-source:") == Some(ep.active_source_id.as_str()))
+        .map(|ep| (true, (!ep.is_ready()).then(|| ep.status.clone())))
+        .unwrap_or((false, None));
+    #[cfg(not(feature = "mod_midia_sala"))]
+    let (is_active_embed_tile, embed_status_note): (bool, Option<String>) = (false, None);
+
+    #[cfg(feature = "mod_midia_sala")]
+    let (fallback_texture, fallback_tex_size) = if !is_active_embed_tile
+        && app.has_modification(crate::config::MOD_MIDIA_SALA)
+    {
+        if let Some(vs_id) = tile.tile_id.strip_prefix("video-source:") {
+            if let Some(vs) = app.video_sources.iter().find(|v| v.id == vs_id).cloned() {
+                if vs.kind == "youtube" {
+                    let thumb_url =
+                        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vs.video_id);
+                    if let Some(tid) = app.resolve_and_load_image(&thumb_url, 640) {
+                        let sz = ui
+                            .ctx()
+                            .tex_manager()
+                            .read()
+                            .meta(tid)
+                            .map(|m| Vec2::new(m.size[0] as f32, m.size[1] as f32));
+                        (Some(tid), sz)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "mod_midia_sala"))]
+    let (fallback_texture, fallback_tex_size) = (None, None);
 
     let show_preview = app.is_tile_preview_enabled(&tile.tile_id, is_focused);
     let tex = if show_preview {
@@ -3263,7 +3529,10 @@ fn render_single_tile_entry(
         .obs_copied_tile_until
         .as_ref()
         .is_some_and(|(id, until)| id == &tile.tile_id && *until > now_epoch_ms());
-    let show_obs_button = app.current_room.is_some() && !tile.is_stopped_by_us;
+    let show_obs_button = app.current_room.is_some()
+        && !tile.is_stopped_by_us
+        && !app.room_capture_protected
+        && (!app.has_modification(crate::config::MOD_MODO_STREAMER) || app.is_streamer_mode_active());
 
     #[cfg(feature = "mod_gravacao")]
     let (show_record_button, is_recording_this_tile, recording_elapsed_secs, show_clip_button, clip_ready) = {
@@ -3297,19 +3566,31 @@ fn render_single_tile_entry(
 
     #[cfg(feature = "mod_controle_remoto")]
     let (show_remote_ctrl_button, remote_ctrl_active) = {
-        let show = app.has_modification(MOD_CONTROLE_REMOTO)
-            && !tile.is_self
-            && tile.peer_id.is_some()
-            && tile.channel.as_deref() != Some("camera")
-            && !tile.is_stopped_by_us;
         let active = app.remote_ctrl_mod.as_ref().is_some_and(|rc| {
             matches!(
                 &rc.role,
                 crate::net::remote_ctrl::RemoteControlRole::Controlling { peer_id, .. }
+                | crate::net::remote_ctrl::RemoteControlRole::Connecting { peer_id, .. }
                 | crate::net::remote_ctrl::RemoteControlRole::Requesting { peer_id, .. }
                 if tile.peer_id.as_deref() == Some(peer_id.as_str())
             )
         });
+        let peer_rc_ready = tile.peer_id.as_deref().is_some_and(|pid| {
+            app.peers.iter().any(|p| {
+                p.id == pid
+                    && p.rc.unwrap_or(false)
+                    && p.app.unwrap_or(false)
+                    && p.rc_by.is_none()
+                    && p.user_id.is_some()
+            })
+        });
+        let show = app.has_modification(MOD_CONTROLE_REMOTO)
+            && app.logged_account.is_some()
+            && !tile.is_self
+            && tile.peer_id.is_some()
+            && tile.channel.as_deref() != Some("camera")
+            && !tile.is_stopped_by_us
+            && (peer_rc_ready || active);
         (show, active)
     };
     #[cfg(not(feature = "mod_controle_remoto"))]
@@ -3389,6 +3670,121 @@ fn render_single_tile_entry(
     #[cfg(not(feature = "mod_gravacao"))]
     let being_recorded_by: Option<String> = None;
 
+    #[cfg(feature = "mod_midia_sala")]
+    let (transport, vs_watch_target) = {
+        let mut tr: Option<MediaTransportView> = None;
+        let mut vs_watch: Option<crate::ui::embed_player::PendingEmbedWatch> = None;
+
+        if app.has_modification(crate::config::MOD_MIDIA_SALA) {
+            if let Some(ch) = tile.channel.as_deref() {
+                if ch.starts_with("file") {
+                    if tile.is_self {
+                        if let Some(snap) = app.local_media.as_ref().and_then(|m| m.find_slot(ch)) {
+                            let pos = if snap.playing {
+                                let el = crate::net::signaling::now_epoch_ms().saturating_sub(snap.updated_at) as f64 / 1000.0;
+                                (snap.position_seconds + el).min(snap.duration.max(0.0))
+                            } else {
+                                snap.position_seconds.min(snap.duration.max(0.0))
+                            };
+                            if snap.playing {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                            }
+                            tr = Some(MediaTransportView {
+                                playing: snap.playing,
+                                position_secs: pos,
+                                duration_secs: snap.duration,
+                                index: snap.index,
+                                count: snap.count,
+                                can_control: true,
+                                control_mode_anyone: snap.control_mode == "anyone",
+                                can_toggle_lock: true,
+                                show_opt_in_watch: false,
+                            });
+                        }
+                    } else if let Some(ref pid) = tile.peer_id {
+                        if let Some(sf) = app
+                            .peers
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .and_then(|p| p.files.iter().find(|f| f.channel == ch))
+                            .cloned()
+                        {
+                            let pos = crate::net::room_media::extrapolate_position_seconds(
+                                sf.position_seconds,
+                                sf.playing,
+                                1.0,
+                                sf.updated_at,
+                                app.server_clock_offset_ms,
+                            )
+                            .min(sf.duration.max(0.0));
+                            if sf.playing {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                            }
+                            let can_ctrl = sf.control_mode == "anyone" || app.is_room_manager();
+                            tr = Some(MediaTransportView {
+                                playing: sf.playing,
+                                position_secs: pos,
+                                duration_secs: sf.duration,
+                                index: sf.index,
+                                count: sf.count,
+                                can_control: can_ctrl,
+                                control_mode_anyone: sf.control_mode == "anyone",
+                                can_toggle_lock: false,
+                                show_opt_in_watch: false,
+                            });
+                        }
+                    }
+                }
+            } else if let Some(vs_id) = tile.tile_id.strip_prefix("video-source:") {
+                if let Some(vs) = app.video_sources.iter().find(|v| v.id == vs_id).cloned() {
+                    let pos = crate::net::room_media::extrapolate_position_seconds(
+                        vs.position_seconds,
+                        vs.playing,
+                        vs.playback_rate,
+                        vs.updated_at,
+                        app.server_clock_offset_ms,
+                    );
+                    if vs.playing {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    let is_owner = app.self_user_id.as_deref() == Some(vs.added_by_id.as_str())
+                        || app.self_id.as_deref() == Some(vs.added_by_id.as_str());
+                    let can_ctrl = vs.control_mode == "anyone" || app.is_room_manager() || is_owner;
+                    vs_watch = Some(crate::ui::embed_player::PendingEmbedWatch {
+                        source_id: vs.id.clone(),
+                        title: tile.title.clone(),
+                        kind: vs.kind.clone(),
+                        video_id: vs.video_id.clone(),
+                        playlist_id: vs.playlist_id.clone(),
+                        position_secs: vs.position_seconds,
+                        playing: vs.playing,
+                        playback_rate: vs.playback_rate,
+                        playlist_index: vs.playlist_index,
+                        updated_at_ms: vs.updated_at,
+                        can_control: can_ctrl,
+                        is_sole_controller: is_owner && vs.control_mode != "anyone",
+                        volume: vol,
+                        muted: muted || app.mixer.deafened.load(Ordering::Relaxed),
+                    });
+                    tr = Some(MediaTransportView {
+                        playing: vs.playing,
+                        position_secs: pos,
+                        duration_secs: 0.0,
+                        index: 0,
+                        count: 1,
+                        can_control: can_ctrl,
+                        control_mode_anyone: vs.control_mode == "anyone",
+                        can_toggle_lock: false,
+                        show_opt_in_watch: true,
+                    });
+                }
+            }
+        }
+        (tr, vs_watch)
+    };
+    #[cfg(not(feature = "mod_midia_sala"))]
+    let transport = None;
+
     let interaction = render_video_tile(
         ui,
         VideoTileViewModel {
@@ -3396,6 +3792,8 @@ fn render_single_tile_entry(
             title: &tile.title,
             badge: &tile.badge,
             texture: tex,
+            fallback_texture,
+            fallback_tex_size,
             is_self: tile.is_self,
             is_focused,
             is_hyperfocused,
@@ -3405,7 +3803,12 @@ fn render_single_tile_entry(
             preview_paused_eco: !show_preview && !tile.is_stopped_by_us && !tile.is_ad_paused,
             is_resuming: tile.is_resuming,
             is_ad_paused: tile.is_ad_paused,
-            placeholder_note: tile.placeholder_note.as_deref(),
+            embed_active: is_active_embed_tile,
+            placeholder_note: if is_active_embed_tile {
+                embed_status_note.as_deref()
+            } else {
+                tile.placeholder_note.as_deref()
+            },
             muted,
             volume: vol,
             allow_audio_controls: tile.volume_key.is_some(),
@@ -3430,9 +3833,182 @@ fn render_single_tile_entry(
             resolution_label: tile.resolution_label.clone(),
             annotate_layer,
             annotate_button,
+            transport,
         },
         size,
     );
+
+    #[cfg(feature = "mod_midia_sala")]
+    if is_active_embed_tile {
+        let vr = interaction.video_rect;
+        if interaction.close_embed {
+            app.close_in_app_embed_player();
+        } else if vr != Rect::NOTHING {
+            let hide_for_modal = app.has_overlay_popup_open();
+            let embed_rect = Rect::from_min_max(
+                pos2(vr.left() + 4.0, (vr.top() + 40.0).min(vr.bottom())),
+                pos2(
+                    (vr.right() - 4.0).max(vr.left() + 4.0),
+                    (vr.bottom() - 4.0).max(vr.top() + 40.0),
+                ),
+            );
+            let visible = !hide_for_modal && embed_rect.width() >= 96.0 && embed_rect.height() >= 64.0;
+            let ppp = ui.ctx().pixels_per_point();
+            if let Some(ref mut ep) = app.embed_player {
+                if visible {
+                    let rect_px = [
+                        (embed_rect.min.x * ppp).round() as i32,
+                        (embed_rect.min.y * ppp).round() as i32,
+                        (embed_rect.width() * ppp).round() as i32,
+                        (embed_rect.height() * ppp).round() as i32,
+                    ];
+                    ep.sync_to_rect(rect_px, true);
+                    if !ep.is_ready() {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                    }
+                } else {
+                    ep.sync_to_rect([0, 0, 64, 64], false);
+                    if hide_for_modal {
+                        ui.painter().text(
+                            embed_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Embed oculto enquanto a janela sobreposta está aberta",
+                            egui::FontId::proportional(11.5),
+                            TEXT_MUTED,
+                        );
+                    }
+                }
+                *embed_synced_this_frame = true;
+            }
+            sync_active_embed_with_room(app, tile);
+        }
+    }
+    #[cfg(not(feature = "mod_midia_sala"))]
+    let _ = (is_active_embed_tile, &embed_status_note, embed_synced_this_frame);
+
+    #[cfg(feature = "mod_midia_sala")]
+    if let Some(tr_act) = interaction.transport_action {
+        if let Some(ch) = tile.channel.as_deref() {
+            if ch.starts_with("file") {
+                if tile.is_self {
+                    use crate::media::local_media_player::LocalFileCommand;
+                    match tr_act {
+                        MediaTransportAction::TogglePlay => {
+                            app.control_local_media(ch, LocalFileCommand::TogglePlay);
+                        }
+                        MediaTransportAction::Seek(s) => {
+                            app.control_local_media(ch, LocalFileCommand::Seek(s));
+                        }
+                        MediaTransportAction::Skip(delta) => {
+                            if let Some(snap) = app.local_media.as_ref().and_then(|m| m.find_slot(ch)) {
+                                let target = (snap.position_seconds + delta).clamp(0.0, snap.duration.max(0.0));
+                                app.control_local_media(ch, LocalFileCommand::Seek(target));
+                            }
+                        }
+                        MediaTransportAction::Prev => {
+                            app.control_local_media(ch, LocalFileCommand::Previous);
+                        }
+                        MediaTransportAction::Next => {
+                            app.control_local_media(ch, LocalFileCommand::Next);
+                        }
+                        MediaTransportAction::ToggleLock => {
+                            if let Some(snap) = app.local_media.as_ref().and_then(|m| m.find_slot(ch)) {
+                                let next_mode = if snap.control_mode == "anyone" { "owner" } else { "anyone" };
+                                app.control_local_media(
+                                    ch,
+                                    LocalFileCommand::SetControlMode(next_mode.to_string()),
+                                );
+                            }
+                        }
+                        MediaTransportAction::StopOrRemove => {
+                            app.stop_local_media_slot(ch);
+                        }
+                        MediaTransportAction::OptInWatch => {}
+                    }
+                    app.announce_sharing();
+                } else if let Some(ref pid) = tile.peer_id {
+                    let cur_pos = app
+                        .peers
+                        .iter()
+                        .find(|p| &p.id == pid)
+                        .and_then(|p| p.files.iter().find(|f| f.channel == ch))
+                        .map(|f| {
+                            crate::net::room_media::extrapolate_position_seconds(
+                                f.position_seconds,
+                                f.playing,
+                                1.0,
+                                f.updated_at,
+                                app.server_clock_offset_ms,
+                            )
+                        })
+                        .unwrap_or(0.0);
+                    match tr_act {
+                        MediaTransportAction::TogglePlay => {
+                            app.send_remote_file_control(pid, ch, "toggle", None, None);
+                        }
+                        MediaTransportAction::Seek(s) => {
+                            app.send_remote_file_control(pid, ch, "seek", Some(s), None);
+                        }
+                        MediaTransportAction::Skip(delta) => {
+                            app.send_remote_file_control(pid, ch, "seek", Some((cur_pos + delta).max(0.0)), None);
+                        }
+                        MediaTransportAction::Prev => {
+                            app.send_remote_file_control(pid, ch, "previous", None, None);
+                        }
+                        MediaTransportAction::Next => {
+                            app.send_remote_file_control(pid, ch, "next", None, None);
+                        }
+                        MediaTransportAction::StopOrRemove | MediaTransportAction::ToggleLock | MediaTransportAction::OptInWatch => {}
+                    }
+                }
+            }
+        } else if let Some(vs_id) = tile.tile_id.strip_prefix("video-source:") {
+            if let Some(vs) = app.video_sources.iter().find(|v| v.id == vs_id).cloned() {
+                let cur_pos = crate::net::room_media::extrapolate_position_seconds(
+                    vs.position_seconds,
+                    vs.playing,
+                    vs.playback_rate,
+                    vs.updated_at,
+                    app.server_clock_offset_ms,
+                );
+                match tr_act {
+                    MediaTransportAction::TogglePlay => {
+                        app.send_ws_json(crate::net::room_media::ws_video_source_state(
+                            &vs.id,
+                            !vs.playing,
+                            cur_pos,
+                            vs.playback_rate,
+                        ));
+                    }
+                    MediaTransportAction::Skip(delta) => {
+                        app.send_ws_json(crate::net::room_media::ws_video_source_state(
+                            &vs.id,
+                            vs.playing,
+                            (cur_pos + delta).max(0.0),
+                            vs.playback_rate,
+                        ));
+                    }
+                    MediaTransportAction::Seek(s) => {
+                        app.send_ws_json(crate::net::room_media::ws_video_source_state(
+                            &vs.id,
+                            vs.playing,
+                            s.max(0.0),
+                            vs.playback_rate,
+                        ));
+                    }
+                    MediaTransportAction::StopOrRemove => {
+                        app.send_ws_json(crate::net::room_media::ws_video_source_remove(&vs.id));
+                    }
+                    MediaTransportAction::OptInWatch => {
+                        if let Some(pair) = vs_watch_target {
+                            app.pending_embed_watch = Some(pair);
+                        }
+                    }
+                    MediaTransportAction::Prev | MediaTransportAction::Next | MediaTransportAction::ToggleLock => {}
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "mod_ferramentas")]
     {
@@ -3600,6 +4176,13 @@ fn render_single_tile_entry(
         if tile.channel.as_deref() == Some("camera") {
             app.stop_camera();
         } else if let Some(ref ch) = tile.channel {
+            #[cfg(feature = "mod_midia_sala")]
+            if ch.starts_with("file") {
+                app.stop_local_media_slot(ch);
+            } else {
+                app.stop_screen_slot(ch);
+            }
+            #[cfg(not(feature = "mod_midia_sala"))]
             app.stop_screen_slot(ch);
         }
     }
@@ -3628,6 +4211,158 @@ fn render_single_tile_entry(
             if let (Some(ch), Some(pid)) = (&tile.channel, &tile.peer_id) {
                 app.mixer.set_source_volume(&format!("{}:{}", ch, pid), new_v);
             }
+        }
+    }
+}
+
+#[cfg(feature = "mod_midia_sala")]
+fn sync_active_embed_with_room(app: &mut GoLiveLiteApp, tile: &MediaTileEntry) {
+    let Some(vs_id) = tile.tile_id.strip_prefix("video-source:") else {
+        return;
+    };
+    let Some(vs) = app.video_sources.iter().find(|v| v.id == vs_id).cloned() else {
+        return;
+    };
+    let is_owner = app.self_user_id.as_deref() == Some(vs.added_by_id.as_str())
+        || app.self_id.as_deref() == Some(vs.added_by_id.as_str());
+    let can_control = vs.control_mode == "anyone" || app.is_room_manager() || is_owner;
+    let is_sole_controller = is_owner && vs.control_mode != "anyone";
+    let vol = tile
+        .volume_key
+        .as_ref()
+        .map(|k| app.config.get_transmission_volume(k))
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let muted = app.mixer.deafened.load(Ordering::Relaxed)
+        || tile
+            .volume_key
+            .as_ref()
+            .map(|k| app.config.is_transmission_muted(k))
+            .unwrap_or(false);
+    let clock_offset = app.server_clock_offset_ms;
+
+    let outgoing = if let Some(ref mut ep) = app.embed_player {
+        if ep.active_source_id != vs.id {
+            return;
+        }
+        ep.push_room_state(
+            vs.playing,
+            vs.position_seconds,
+            vs.playback_rate,
+            vs.playlist_index,
+            vs.updated_at,
+            can_control,
+            is_sole_controller,
+            vol,
+            muted,
+            clock_offset,
+        );
+        ep.drain_outgoing_states()
+    } else {
+        Vec::new()
+    };
+
+    if !can_control {
+        return;
+    }
+    for ev in outgoing {
+        app.send_ws_json(crate::net::room_media::ws_video_source_state_with_playlist(
+            &ev.source_id,
+            ev.playing,
+            ev.position_seconds,
+            ev.playback_rate,
+            ev.playlist_index,
+        ));
+    }
+}
+
+#[cfg(feature = "mod_midia_sala")]
+fn check_in_app_embed_alive(app: &mut GoLiveLiteApp) {
+    let Some((active_src_id, ep_alive, ep_err)) = app
+        .embed_player
+        .as_mut()
+        .map(|ep| (ep.active_source_id.clone(), ep.is_child_alive(), ep.last_error()))
+    else {
+        return;
+    };
+    let still_exists = app.video_sources.iter().any(|v| v.id == active_src_id);
+    if !still_exists || !ep_alive {
+        if let Some(err) = ep_err {
+            app.embed_player_error = Some(err);
+        }
+        app.close_in_app_embed_player();
+    }
+}
+
+#[cfg(feature = "mod_midia_sala")]
+fn render_embed_watch_warning_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    let Some(req) = app.pending_embed_watch.clone() else {
+        return;
+    };
+    let preview_url = crate::ui::embed_player::build_fallback_watch_url(
+        &req.kind,
+        &req.video_id,
+        req.position_secs,
+    );
+    let mut open = true;
+    let mut decision: Option<bool> = None;
+    centered_movable_window(
+        "Abrir embed no Go Live - Lite",
+        "golive_embed_watch_warning_modal",
+        ctx,
+        Vec2::new(450.0, 225.0),
+    )
+    .open(&mut open)
+    .resizable(false)
+    .frame(
+        egui::Frame::window(&ctx.style())
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(14.0))
+            .inner_margin(egui::Margin::same(16.0)),
+    )
+    .show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(
+            RichText::new(&req.title)
+                .size(13.5)
+                .semibold()
+                .color(TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(
+                "Aviso de consumo: abrir o embed direto (YouTube, Twitch ou Kick) dentro do Go Live - Lite aumenta o consumo de RAM e CPU enquanto estiver carregado.\n\nVocê pode fechar o embed a qualquer momento para voltar à economia máxima.",
+            )
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+        );
+        ui.label(
+            RichText::new(&preview_url)
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Concordar e abrir embed").semibold().color(Color32::WHITE))
+                        .fill(EMERALD)
+                        .rounding(Rounding::same(8.0)),
+                )
+                .clicked()
+            {
+                decision = Some(true);
+            }
+            if ui.button("Cancelar").clicked() {
+                decision = Some(false);
+            }
+        });
+    });
+
+    if !open || decision.is_some() {
+        app.pending_embed_watch = None;
+        if decision == Some(true) {
+            app.open_in_app_embed_player(req);
         }
     }
 }
@@ -3722,6 +4457,20 @@ fn render_mic_popover(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     .store(app.config.push_to_talk_enabled, Ordering::Relaxed);
                 app.config.save();
             }
+
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut app.config.noise_suppression_enabled,
+                    "Supressão de ruído (reduz chiado/ventoinha)",
+                )
+                .changed()
+            {
+                app.mic
+                    .state
+                    .set_noise_suppression(app.config.noise_suppression_enabled);
+                app.config.save();
+            }
         });
     if !open {
         app.show_mic_popover = false;
@@ -3785,6 +4534,160 @@ fn render_speaker_popover(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         });
     if !open {
         app.show_speaker_popover = false;
+    }
+}
+
+fn render_camera_popover(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    if !app.show_camera_popover {
+        return;
+    }
+    if app.cached_camera_devices.is_empty() {
+        app.refresh_camera_devices();
+    }
+    let mut open = true;
+    centered_movable_window(
+        "Selecionar Câmera",
+        "golive_camera_popover_modal",
+        ctx,
+        Vec2::new(330.0, 210.0),
+    )
+    .open(&mut open)
+    .default_width(330.0)
+    .frame(
+        egui::Frame::window(&ctx.style())
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(14.0)),
+    )
+    .show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Câmera do dispositivo:")
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Atualizar").clicked() {
+                    app.refresh_camera_devices();
+                }
+            });
+        });
+
+        #[cfg(feature = "mod_camera_celular")]
+        let phone_cam_streaming = app.phone_cam_video_active.load(Ordering::Relaxed);
+        #[cfg(not(feature = "mod_camera_celular"))]
+        let phone_cam_streaming = false;
+
+        let cams = app.cached_camera_devices.clone();
+        for cam in cams {
+            let is_sel = !phone_cam_streaming && app.config.selected_camera_index == cam.index;
+            let label = if cam.is_hardware {
+                cam.name.clone()
+            } else {
+                format!("{} (fallback)", cam.name)
+            };
+            if ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::SelectableLabel::new(is_sel, label),
+                )
+                .clicked()
+            {
+                app.select_camera_index(cam.index);
+                app.show_camera_popover = false;
+            }
+        }
+
+        #[cfg(feature = "mod_camera_celular")]
+        if app.has_modification(crate::config::MOD_CAMERA_CELULAR) {
+            ui.separator();
+            ui.label(
+                RichText::new("Câmera pelo Celular")
+                    .size(12.0)
+                    .semibold()
+                    .color(TEXT_PRIMARY),
+            );
+            let online_cams: Vec<(String, String, bool)> = app
+                .phone_cam_mod
+                .as_ref()
+                .map(|pc| {
+                    let active_conn = pc.active_conn.as_deref();
+                    pc.online_cams
+                        .iter()
+                        .map(|c| {
+                            let is_active =
+                                pc.stream_active && active_conn == Some(c.conn.as_str());
+                            (c.conn.clone(), c.name.clone(), is_active)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut phone_action: Option<(String, bool)> = None;
+            for (conn, name, is_active) in online_cams {
+                let text = if is_active {
+                    format!("📱 {name} (Em uso — clique para parar)")
+                } else {
+                    format!("📱 {name}")
+                };
+                if ui
+                    .add_sized(
+                        Vec2::new(ui.available_width(), 28.0),
+                        egui::SelectableLabel::new(is_active && phone_cam_streaming, text),
+                    )
+                    .clicked()
+                {
+                    phone_action = Some((conn, is_active));
+                }
+            }
+            if let Some((conn, was_active)) = phone_action {
+                if was_active {
+                    if let Some(ref mut pc) = app.phone_cam_mod {
+                        pc.stop_phone_stream();
+                    }
+                    app.deactivate_phone_camera_source();
+                } else if let Some(ref mut pc) = app.phone_cam_mod {
+                    let use_mic = pc.want_mic;
+                    pc.start_phone_stream(&conn, true, use_mic);
+                }
+                app.show_camera_popover = false;
+            }
+
+            if ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::Button::new("Conectar celular (QR Code)...").fill(BG_ELEVATED),
+                )
+                .clicked()
+            {
+                let pc = app.phone_cam_mod.get_or_insert_with(|| {
+                    Box::new(crate::net::phone_camera::PhoneCamModState::new())
+                });
+                pc.open = true;
+                app.show_camera_popover = false;
+            }
+        }
+
+        #[cfg(feature = "mod_efeitos_camera")]
+        if app.has_modification(crate::config::MOD_EFEITOS_CAMERA) {
+            ui.separator();
+            if ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::Button::new("Fundo virtual e efeitos...").fill(BG_ELEVATED),
+                )
+                .clicked()
+            {
+                let fx = app.camera_effects_mod.get_or_insert_with(|| {
+                    Box::new(crate::ui::camera_effects_panel::CameraEffectsModState::new())
+                });
+                fx.open = true;
+                app.show_camera_popover = false;
+            }
+        }
+    });
+    if !open {
+        app.show_camera_popover = false;
     }
 }
 
@@ -3925,7 +4828,47 @@ fn render_fullscreen_stage(app: &mut GoLiveLiteApp, ctx: &egui::Context, tile: &
             video_rect = rect;
             ui.painter().rect_filled(rect, Rounding::ZERO, Color32::BLACK);
 
-            if tile.is_resuming {
+            #[cfg(feature = "mod_midia_sala")]
+            let fs_is_embed = {
+                check_in_app_embed_alive(app);
+                let hide_for_modal = app.has_overlay_popup_open();
+                let ppp = ctx.pixels_per_point();
+                if let Some(ref mut ep) = app.embed_player {
+                    if tile.tile_id.strip_prefix("video-source:") == Some(ep.active_source_id.as_str()) {
+                        let er = Rect::from_min_max(
+                            pos2(rect.left() + 4.0, (rect.top() + 46.0).min(rect.bottom())),
+                            pos2((rect.right() - 4.0).max(rect.left() + 4.0), (rect.bottom() - 4.0).max(rect.top() + 46.0)),
+                        );
+                        if !hide_for_modal && er.width() >= 96.0 && er.height() >= 64.0 {
+                            ep.sync_to_rect(
+                                [
+                                    (er.min.x * ppp).round() as i32,
+                                    (er.min.y * ppp).round() as i32,
+                                    (er.width() * ppp).round() as i32,
+                                    (er.height() * ppp).round() as i32,
+                                ],
+                                true,
+                            );
+                        } else {
+                            ep.sync_to_rect([0, 0, 64, 64], false);
+                        }
+                        true
+                    } else {
+                        ep.sync_to_rect([0, 0, 64, 64], false);
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(feature = "mod_midia_sala"))]
+            let fs_is_embed = false;
+
+            if fs_is_embed {
+                // WebView2 ocupa a janela em tela cheia abaixo da barra superior.
+                #[cfg(feature = "mod_midia_sala")]
+                sync_active_embed_with_room(app, tile);
+            } else if tile.is_resuming {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -4520,6 +5463,10 @@ fn render_pip_viewport(
     ctx: &egui::Context,
     tiles: &[MediaTileEntry],
 ) {
+    if app.room_capture_protected {
+        app.pip_tile_id = None;
+        return;
+    }
     let Some(pip_id) = app.pip_tile_id.clone() else {
         return;
     };

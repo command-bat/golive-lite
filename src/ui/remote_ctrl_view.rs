@@ -20,11 +20,12 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use crate::app::GoLiveLiteApp;
 use crate::net::protocol::{IceServerConfig, SignalData};
 use crate::net::remote_ctrl::{
-    encode_wav_16khz_mono, inject_wire_packet, is_emergency_stop_pressed, post_transcribe_wav,
-    post_transcript_summary, post_translate_texts, ws_live_transcript_line,
+    caption_lang_label, encode_wav_16khz_mono, format_transcript_md, format_transcript_srt,
+    format_transcript_txt, format_transcript_vtt, inject_wire_packet, is_emergency_stop_pressed,
+    post_transcribe_wav, post_transcript_summary, post_translate_texts, ws_live_transcript_line,
     ws_live_transcript_status, ws_rc_signal_bye, ws_remote_answer, ws_remote_offer,
     ws_remote_open, ws_remote_request, ws_remote_state, RemoteControlRole, TranscriptLine,
-    WirePacket, PERM_KEYBOARD, PERM_MOUSE,
+    WirePacket, OFFICIAL_CAPTION_LANGS, PERM_KEYBOARD, PERM_MOUSE,
 };
 use crate::net::signaling::SignalingCommand;
 use crate::net::webrtc::create_rc_peer_connection;
@@ -52,6 +53,10 @@ enum RcEv {
         lang: Option<String>,
         dur_ms: u64,
     },
+    LineTranslated {
+        line_id: String,
+        translated: String,
+    },
     SttError(String),
     SummaryLoaded(Result<String, String>),
 }
@@ -60,6 +65,7 @@ pub struct RemoteCtrlModState {
     pub open: bool,
     pub accepting_requests: bool,
     pub captions_overlay: bool,
+    pub keep_original: bool,
     pub allow_keyboard_on_accept: bool,
     pub role: RemoteControlRole,
     pub transcripts: Vec<TranscriptLine>,
@@ -76,6 +82,7 @@ pub struct RemoteCtrlModState {
     pub stt_enabled: bool,
     pub stt_lang: String,
     pub translate_to: String,
+    pub account_token_cache: Option<String>,
     pub summary_text: Option<String>,
     pub summary_loading: bool,
     stt_stop: Option<Arc<AtomicBool>>,
@@ -92,7 +99,8 @@ impl RemoteCtrlModState {
             open: false,
             accepting_requests: true,
             captions_overlay: false,
-            allow_keyboard_on_accept: false,
+            keep_original: true,
+            allow_keyboard_on_accept: true,
             role: RemoteControlRole::Idle,
             transcripts: Vec::new(),
             manual_caption_draft: String::new(),
@@ -106,6 +114,7 @@ impl RemoteCtrlModState {
             stt_enabled: false,
             stt_lang: "auto".to_string(),
             translate_to: String::new(),
+            account_token_cache: None,
             summary_text: None,
             summary_loading: false,
             stt_stop: None,
@@ -281,7 +290,9 @@ impl RemoteCtrlModState {
         rt: &Arc<tokio::runtime::Runtime>,
         ctx: egui::Context,
     ) {
-        self.stop_session(&sig_tx);
+        if let Some(tx) = self.rc_cmd_tx.take() {
+            let _ = tx.send(RcCmd::Close { notify_bye: false });
+        }
         self.session_seq = self.session_seq.wrapping_add(1);
         let sid = self.session_seq;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RcCmd>();
@@ -787,6 +798,42 @@ impl RemoteCtrlModState {
         }
     }
 
+    pub fn spawn_translate_batch(&self, items: Vec<(String, String)>, ctx: &egui::Context) {
+        let to = self.translate_to.trim().to_string();
+        if to.is_empty() || items.is_empty() {
+            return;
+        }
+        let Some(tok) = self
+            .account_token_cache
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let ev_tx = self.ev_tx.clone();
+        let ctx_s = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-tr-lines".into())
+            .spawn(move || {
+                let texts: Vec<String> = items.iter().map(|(_, t)| t.clone()).collect();
+                if let Ok(translated_list) = post_translate_texts(&tok, &texts, &to) {
+                    for ((line_id, _), tr) in items.into_iter().zip(translated_list.into_iter()) {
+                        let tr_clean = tr.trim().to_string();
+                        if !tr_clean.is_empty() {
+                            let _ = ev_tx.send(RcEv::LineTranslated {
+                                line_id,
+                                translated: tr_clean,
+                            });
+                        }
+                    }
+                    ctx_s.request_repaint();
+                }
+            })
+            .ok();
+    }
+
     pub fn handle_ws_event(
         &mut self,
         ev: Value,
@@ -827,18 +874,61 @@ impl RemoteCtrlModState {
                     .map(str::to_string)
                     .or_else(|| peers.iter().find(|p| p.id == speaker_id).map(|p| p.name.clone()))
                     .unwrap_or_else(|| "Participante".to_string());
+                self.line_seq = self.line_seq.wrapping_add(1);
+                let line_id = ev
+                    .get("lineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("peer-{}", self.line_seq));
+                let src_lang = ev
+                    .get("lang")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let dur_ms = ev
+                    .get("durMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2500);
                 let translated = ev
                     .get("translatedText")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                self.transcripts.push(TranscriptLine {
-                    speaker,
-                    text,
-                    translated,
-                });
-                if self.transcripts.len() > 200 {
-                    let excess = self.transcripts.len() - 200;
-                    self.transcripts.drain(0..excess);
+
+                let needs_translate = translated.is_none()
+                    && !self.translate_to.is_empty()
+                    && src_lang.as_deref() != Some(self.translate_to.as_str());
+
+                if let Some(existing) = self.transcripts.iter_mut().find(|l| l.line_id == line_id) {
+                    existing.text = text.clone();
+                    if translated.is_some() {
+                        existing.translated = translated.clone();
+                    }
+                    if src_lang.is_some() {
+                        existing.lang = src_lang;
+                    }
+                    existing.dur_ms = dur_ms;
+                } else {
+                    self.transcripts.push(TranscriptLine {
+                        line_id: line_id.clone(),
+                        speaker,
+                        text: text.clone(),
+                        translated,
+                        lang: src_lang,
+                        ts_ms: crate::net::signaling::now_epoch_ms(),
+                        dur_ms,
+                    });
+                    if self.transcripts.len() > 200 {
+                        let excess = self.transcripts.len() - 200;
+                        self.transcripts.drain(0..excess);
+                    }
+                }
+                if needs_translate {
+                    self.spawn_translate_batch(vec![(line_id, text)], ctx);
                 }
             }
             "remote-control-requested" | "remote-control-offered" => {
@@ -922,6 +1012,7 @@ impl RemoteCtrlModState {
         sig_tx: &mpsc::UnboundedSender<SignalingCommand>,
         self_id: Option<&str>,
         self_name: &str,
+        ctx: &egui::Context,
     ) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
@@ -934,14 +1025,14 @@ impl RemoteCtrlModState {
                             peer_id,
                             peer_name,
                             as_host: false,
-                            ..
+                            allow_keyboard: prev_kb,
                         } = self.role.clone()
                         {
                             self.role = RemoteControlRole::Controlling {
                                 peer_id,
                                 peer_name,
                                 rtt_ms: None,
-                                allow_keyboard,
+                                allow_keyboard: prev_kb || allow_keyboard,
                             };
                             self.status_msg = Some("Controle remoto P2P conectado!".to_string());
                         }
@@ -1028,14 +1119,32 @@ impl RemoteCtrlModState {
                         lang.as_deref(),
                         dur_ms,
                     )));
+                    let needs_tr = translated.is_none()
+                        && !self.translate_to.is_empty()
+                        && lang.as_deref() != Some(self.translate_to.as_str());
                     self.transcripts.push(TranscriptLine {
+                        line_id: lid.clone(),
                         speaker: self_name.to_string(),
-                        text,
+                        text: text.clone(),
                         translated,
+                        lang,
+                        ts_ms: crate::net::signaling::now_epoch_ms(),
+                        dur_ms,
                     });
                     if self.transcripts.len() > 200 {
                         let excess = self.transcripts.len() - 200;
                         self.transcripts.drain(0..excess);
+                    }
+                    if needs_tr {
+                        self.spawn_translate_batch(vec![(lid, text)], ctx);
+                    }
+                }
+                RcEv::LineTranslated {
+                    line_id,
+                    translated,
+                } => {
+                    if let Some(line) = self.transcripts.iter_mut().find(|l| l.line_id == line_id) {
+                        line.translated = Some(translated);
                     }
                 }
                 RcEv::SttError(e) => {
@@ -1166,7 +1275,7 @@ pub fn handle_controlled_tile_input(
     let rtt_txt = rtt_ms
         .map(|m| format!(" • {m} ms"))
         .unwrap_or_default();
-    let kb_txt = if allow_kb { " • Teclado ON" } else { "" };
+    let kb_txt = if allow_kb { " • Teclado ON" } else { " • Só mouse" };
     ui.painter().text(
         pos2(bar.left() + 10.0, bar.center().y),
         Align2::LEFT_CENTER,
@@ -1206,7 +1315,15 @@ pub fn handle_controlled_tile_input(
         ui.id().with(("rc_tile_cap", peer_id)),
         Sense::click_and_drag(),
     );
-    if let Some(pos) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+    if resp.clicked() || resp.drag_started() {
+        resp.request_focus();
+    }
+    let pointer_pos = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+    if let Some(pos) = pointer_pos {
+        // Indicador visual do ponteiro remoto para garantir visibilidade mesmo se a captura do cursor variar
+        ui.painter().circle_stroke(pos, 7.5, Stroke::new(1.5_f32, Color32::WHITE));
+        ui.painter().circle_filled(pos, 3.0, EMERALD_BRIGHT);
+
         let nx = ((pos.x - video_rect.left()) / video_rect.width()).clamp(0.0, 1.0);
         let ny = ((pos.y - video_rect.top()) / video_rect.height()).clamp(0.0, 1.0);
         let x = (nx * 65535.0).round() as u16;
@@ -1224,8 +1341,8 @@ pub fn handle_controlled_tile_input(
                 } => {
                     let b = match button {
                         egui::PointerButton::Primary => Some(0u8),
-                        egui::PointerButton::Middle => Some(1u8),
-                        egui::PointerButton::Secondary => Some(2u8),
+                        egui::PointerButton::Secondary => Some(1u8),
+                        egui::PointerButton::Middle => Some(2u8),
                         egui::PointerButton::Extra1 => Some(3u8),
                         egui::PointerButton::Extra2 => Some(4u8),
                     };
@@ -1240,7 +1357,16 @@ pub fn handle_controlled_tile_input(
                         st.send_packet(false, WirePacket::Wheel { dx, dy });
                     }
                 }
-                egui::Event::Key { key, pressed, repeat, .. } if allow_kb && !repeat => {
+                _ => {}
+            }
+        }
+    }
+
+    if allow_kb && (resp.hovered() || resp.has_focus()) {
+        let events = ui.input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key { key, pressed, repeat, .. } = ev {
+                if !repeat {
                     if let Some(code) = egui_key_to_dom_code(key) {
                         st.send_packet(
                             false,
@@ -1251,7 +1377,6 @@ pub fn handle_controlled_tile_input(
                         );
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -1324,8 +1449,10 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
         })
         .collect();
 
+    let acc_tok = app.config.account_token.clone();
     if let Some(ref mut st) = app.remote_ctrl_mod {
-        st.drain_internal_events(&sig_tx, self_id.as_deref(), &self_name);
+        st.account_token_cache = acc_tok.clone();
+        st.drain_internal_events(&sig_tx, self_id.as_deref(), &self_name, ctx);
 
         if let RemoteControlRole::BeingControlled { .. } | RemoteControlRole::Controlling { .. } =
             st.role
@@ -1459,27 +1586,39 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
                         .rounding(Rounding::same(10.0))
                         .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
-                            ui.set_max_width(520.0);
-                            for line in st.transcripts.iter().rev().take(3).rev() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{}:", line.speaker))
-                                            .size(12.0)
-                                            .semibold()
-                                            .color(INDIGO),
-                                    );
-                                    ui.label(
-                                        RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY),
-                                    );
-                                    if let Some(ref tr) = line.translated {
+                        ui.set_max_width(520.0);
+                        for line in st.transcripts.iter().rev().take(3).rev() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}:", line.speaker))
+                                        .size(12.0)
+                                        .semibold()
+                                        .color(INDIGO),
+                                );
+                                match line.translated.as_deref().filter(|s| !s.trim().is_empty()) {
+                                    Some(tr) if !st.keep_original => {
+                                        ui.label(
+                                            RichText::new(tr).size(12.0).color(EMERALD_BRIGHT),
+                                        );
+                                    }
+                                    Some(tr) => {
+                                        ui.label(
+                                            RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY),
+                                        );
                                         ui.label(
                                             RichText::new(format!("({tr})"))
                                                 .size(11.5)
                                                 .color(EMERALD_BRIGHT),
                                         );
                                     }
-                                });
-                            }
+                                    None => {
+                                        ui.label(
+                                            RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY),
+                                        );
+                                    }
+                                }
+                            });
+                        }
                         });
                 });
         }
@@ -1675,49 +1814,66 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
                                 .color(GOLD),
                         );
                     }
+                    let prev_translate_to = st.translate_to.clone();
+                    let mut retranslate_all = false;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Idioma:").size(11.5).color(TEXT_MUTED));
                         egui::ComboBox::from_id_salt("stt_lang_cb")
-                            .width(82.0)
-                            .selected_text(if st.stt_lang == "auto" { "Auto" } else { &st.stt_lang })
+                            .width(105.0)
+                            .selected_text(caption_lang_label(&st.stt_lang))
                             .show_ui(ui, |ui| {
-                                for (code, label) in [
-                                    ("auto", "Auto"),
-                                    ("pt", "Portugues"),
-                                    ("en", "Ingles"),
-                                    ("es", "Espanhol"),
-                                    ("fr", "Frances"),
-                                    ("de", "Alemao"),
-                                ] {
+                                ui.selectable_value(&mut st.stt_lang, "auto".to_string(), "Auto");
+                                for &(code, label) in OFFICIAL_CAPTION_LANGS {
                                     ui.selectable_value(&mut st.stt_lang, code.to_string(), label);
                                 }
                             });
 
                         ui.label(RichText::new("Traduzir:").size(11.5).color(TEXT_MUTED));
                         egui::ComboBox::from_id_salt("stt_tr_cb")
-                            .width(90.0)
-                            .selected_text(if st.translate_to.is_empty() {
-                                "Desligada"
-                            } else {
-                                &st.translate_to
-                            })
+                            .width(115.0)
+                            .selected_text(caption_lang_label(&st.translate_to))
                             .show_ui(ui, |ui| {
-                                for (code, label) in [
-                                    ("", "Desligada"),
-                                    ("pt", "Portugues"),
-                                    ("en", "Ingles"),
-                                    ("es", "Espanhol"),
-                                ] {
-                                    ui.selectable_value(&mut st.translate_to, code.to_string(), label);
+                                if ui
+                                    .selectable_value(&mut st.translate_to, String::new(), "Desligada")
+                                    .clicked()
+                                {
+                                    for l in &mut st.transcripts {
+                                        l.translated = None;
+                                    }
+                                }
+                                for &(code, label) in OFFICIAL_CAPTION_LANGS {
+                                    if ui
+                                        .selectable_value(&mut st.translate_to, code.to_string(), label)
+                                        .clicked()
+                                    {
+                                        retranslate_all = true;
+                                    }
                                 }
                             });
+                        ui.checkbox(&mut st.keep_original, "Manter original");
                     });
+                    if retranslate_all
+                        && st.translate_to != prev_translate_to
+                        && !st.translate_to.is_empty()
+                    {
+                        for l in &mut st.transcripts {
+                            l.translated = None;
+                        }
+                        let items: Vec<(String, String)> = st
+                            .transcripts
+                            .iter()
+                            .rev()
+                            .take(20)
+                            .map(|l| (l.line_id.clone(), l.text.clone()))
+                            .collect();
+                        st.spawn_translate_batch(items, ctx);
+                    }
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let resp = ui.add_enabled(
                             can_transcript,
                             egui::TextEdit::singleline(&mut st.manual_caption_draft)
-                                .desired_width(250.0)
+                                .desired_width(230.0)
                                 .hint_text("Enviar fala/legenda manual..."),
                         );
                         let enter =
@@ -1734,31 +1890,53 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
                                 text: txt,
                                 translated: None,
                                 lang: Some(st.stt_lang.clone()),
-                                dur_ms: 1500,
+                                dur_ms: 2500,
                             });
                         }
-                        if !st.transcripts.is_empty() && ui.small_button("Copiar .txt").clicked() {
-                            let dump: String = st
-                                .transcripts
-                                .iter()
-                                .map(|l| format!("{}: {}", l.speaker, l.text))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ctx.copy_text(dump);
-                            st.status_msg =
-                                Some("Transcricao copiada para a area de transferencia.".into());
+                        if !st.transcripts.is_empty() {
+                            if ui.small_button("Copiar .txt").clicked() {
+                                let dump = format_transcript_txt(&st.transcripts, st.keep_original);
+                                ctx.copy_text(dump);
+                                st.status_msg = Some(
+                                    "Transcricao (.txt) copiada para a area de transferencia."
+                                        .into(),
+                                );
+                            }
+                            if ui.small_button("Salvar .srt").clicked() {
+                                let body = format_transcript_srt(&st.transcripts, st.keep_original);
+                                match save_transcript_file("legenda-golive.srt", &body) {
+                                    Ok(p) => st.status_msg = Some(format!("Salvo em {p}")),
+                                    Err(e) => st.error_msg = Some(e),
+                                }
+                            }
+                            if ui.small_button("Salvar .vtt").clicked() {
+                                let body = format_transcript_vtt(&st.transcripts, st.keep_original);
+                                match save_transcript_file("legenda-golive.vtt", &body) {
+                                    Ok(p) => st.status_msg = Some(format!("Salvo em {p}")),
+                                    Err(e) => st.error_msg = Some(e),
+                                }
+                            }
+                            if ui.small_button("Salvar .md").clicked() {
+                                let body = format_transcript_md(
+                                    &st.transcripts,
+                                    st.summary_text.as_deref(),
+                                    st.keep_original,
+                                );
+                                match save_transcript_file("transcricao-golive.md", &body) {
+                                    Ok(p) => st.status_msg = Some(format!("Salvo em {p}")),
+                                    Err(e) => st.error_msg = Some(e),
+                                }
+                            }
                         }
                         if !st.transcripts.is_empty() && !st.summary_loading && acc_tok.is_some() {
                             if ui.small_button("Resumir").clicked() {
                                 if let Some(tok) = acc_tok.clone() {
                                     st.summary_loading = true;
-                                    let dump: String = st
-                                        .transcripts
-                                        .iter()
-                                        .map(|l| format!("{}: {}", l.speaker, l.text))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let lang = if st.stt_lang == "auto" {
+                                    let dump =
+                                        format_transcript_txt(&st.transcripts, st.keep_original);
+                                    let lang = if !st.translate_to.is_empty() {
+                                        st.translate_to.clone()
+                                    } else if st.stt_lang == "auto" {
                                         "pt".to_string()
                                     } else {
                                         st.stt_lang.clone()
@@ -1803,13 +1981,27 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
                                     .semibold()
                                     .color(INDIGO),
                             );
-                            ui.label(RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY));
-                            if let Some(ref tr) = line.translated {
-                                ui.label(
-                                    RichText::new(format!("({tr})"))
-                                        .size(11.5)
-                                        .color(EMERALD_BRIGHT),
-                                );
+                            match line.translated.as_deref().filter(|s| !s.trim().is_empty()) {
+                                Some(tr) if !st.keep_original => {
+                                    ui.label(
+                                        RichText::new(tr).size(12.0).color(EMERALD_BRIGHT),
+                                    );
+                                }
+                                Some(tr) => {
+                                    ui.label(
+                                        RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("({tr})"))
+                                            .size(11.5)
+                                            .color(EMERALD_BRIGHT),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new(&line.text).size(12.0).color(TEXT_PRIMARY),
+                                    );
+                                }
                             }
                         });
                     }
@@ -1832,4 +2024,20 @@ pub fn render_remote_ctrl_modal_and_overlay(app: &mut GoLiveLiteApp, ctx: &egui:
             st.open = false;
         }
     }
+}
+
+fn save_transcript_file(default_name: &str, content: &str) -> Result<String, String> {
+    let dir = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| {
+            let dl = p.join("Downloads");
+            if dl.is_dir() { dl } else { p }
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let stamp = crate::net::signaling::now_epoch_ms() / 1000;
+    let file_name = format!("{stamp}-{default_name}");
+    let path = dir.join(file_name);
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Falha ao salvar arquivo: {e}"))?;
+    Ok(path.display().to_string())
 }

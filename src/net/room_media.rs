@@ -242,13 +242,35 @@ pub fn ws_video_source_add(parsed: &ParsedMediaUrl, control_mode: &str) -> Value
     })
 }
 
-pub fn ws_video_source_state(id: &str, playing: bool, position_seconds: f64, playback_rate: f64) -> Value {
-    json!({
+pub fn ws_video_source_state_with_playlist(
+    id: &str,
+    playing: bool,
+    position_seconds: f64,
+    playback_rate: f64,
+    playlist_index: Option<u32>,
+) -> Value {
+    let mut obj = json!({
         "type": "video-source-state",
         "id": id,
         "playing": playing,
         "positionSeconds": position_seconds.max(0.0),
         "playbackRate": playback_rate,
+    });
+    if let Some(idx) = playlist_index {
+        obj["playlistIndex"] = json!(idx);
+    }
+    obj
+}
+
+pub fn ws_video_source_state(id: &str, playing: bool, position_seconds: f64, playback_rate: f64) -> Value {
+    ws_video_source_state_with_playlist(id, playing, position_seconds, playback_rate, None)
+}
+
+pub fn ws_video_source_control_mode(id: &str, control_mode: &str) -> Value {
+    json!({
+        "type": "video-source-control-mode",
+        "id": id,
+        "controlMode": control_mode,
     })
 }
 

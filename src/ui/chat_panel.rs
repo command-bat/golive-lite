@@ -32,6 +32,15 @@ pub struct ChatAdvPanelInput<'a> {
 #[cfg(not(feature = "mod_chat_avancado"))]
 pub type ChatAdvPanelInput<'a> = ();
 
+#[cfg(feature = "mod_chat_avancado")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatPickKind {
+    Image,
+    TakePhoto,
+    Video,
+    AnyFile,
+}
+
 #[derive(Default)]
 pub struct ChatPanelAction {
     pub send_text: Option<String>,
@@ -49,7 +58,9 @@ pub struct ChatPanelAction {
     #[cfg(feature = "mod_chat_avancado")]
     pub send_gif: Option<(String, Option<ChatReplyTo>)>,
     #[cfg(feature = "mod_chat_avancado")]
-    pub pick_files: bool,
+    pub pick_kind: Option<ChatPickKind>,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub paste_clipboard: bool,
     #[cfg(feature = "mod_chat_avancado")]
     pub send_media: Option<(String, Option<ChatReplyTo>)>,
     #[cfg(feature = "mod_chat_avancado")]
@@ -496,7 +507,9 @@ pub fn render_chat_panel(
             });
             #[cfg(not(feature = "mod_chat_avancado"))]
             let adv_extra_h = 0.0_f32;
-            let input_reserve = 48.0
+            let input_reserve = 56.0
+                + if !typing_names.is_empty() { 18.0 } else { 0.0 }
+                + if blocked_notice.is_some() { 20.0 } else { 0.0 }
                 + if reply_target.is_some() { 28.0 } else { 0.0 }
                 + if poll_creator_open { 188.0 } else { 0.0 }
                 + adv_extra_h;
@@ -538,6 +551,7 @@ pub fn render_chat_panel(
             }
 
             egui::ScrollArea::vertical()
+                .id_salt("golive_room_chat_scroll")
                 .max_height(scroll_h)
                 .stick_to_bottom(active_query.is_none())
                 .auto_shrink([false, false])
@@ -1516,50 +1530,191 @@ pub fn render_chat_panel(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
-                        #[cfg(feature = "mod_ferramentas")]
-                        if let Some(ref mut st) = tools {
-                            if can_create_tools {
-                                // Area da altura do campo (h-9) com o circulo de 26 px no
-                                // centro: assim o "+" fica alinhado com o texto, o GIF e o enviar.
-                                let (slot, plus_btn) =
-                                    ui.allocate_exact_size(Vec2::new(32.0, 36.0), Sense::click());
-                                let (fill, col) = if st.chat_poll_open {
-                                    (EMERALD, Color32::WHITE)
-                                } else if plus_btn.hovered() {
-                                    (Color32::from_rgb(58, 66, 78), TEXT_PRIMARY)
-                                } else {
-                                    (Color32::from_rgb(42, 49, 60), TEXT_SECONDARY)
-                                };
-                                ui.painter().circle_filled(slot.center(), 13.0, fill);
-                                icons::paint_plus(ui.painter(), slot.center(), 11.0, col);
-                                let plus_btn = plus_btn
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Criar enquete no chat");
-                                if plus_btn.clicked() {
-                                    st.chat_poll_open = !st.chat_poll_open;
-                                }
-                            }
-                        }
+                        let _ = (can_create_tools, &tools);
 
                         #[cfg(feature = "mod_chat_avancado")]
                         let (show_adv_btns, has_pending, can_gif_here, can_emoji_here, can_attach_here) =
                             if let Some(ref mut ca) = chat_adv {
                                 let has_p = !ca.state.pending_files.is_empty();
-                                if ca.can_image {
-                                    let att_r = icons::icon_button(
-                                        ui,
-                                        Vec2::new(28.0, 36.0),
-                                        Color32::TRANSPARENT,
-                                        Stroke::NONE,
-                                        Rounding::same(10.0),
-                                        "Anexar imagens ou arquivos",
-                                        |p, c, col| icons::paint_paperclip(p, c, 15.0, col),
-                                        if has_p { BLUE_LIGHT } else { TEXT_SECONDARY },
+                                let plus_menu_id = egui::Id::new("chat_plus_menu_open");
+                                let mut plus_open: bool = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp(plus_menu_id))
+                                    .unwrap_or(false);
+                                let mut plus_slot_rect = egui::Rect::NOTHING;
+                                let mut plus_clicked_this_frame = false;
+
+                                if ca.can_image && can_chat {
+                                    let (slot, plus_btn) =
+                                        ui.allocate_exact_size(Vec2::new(32.0, 36.0), Sense::click());
+                                    plus_slot_rect = slot;
+                                    let (fill, stroke, col) = if plus_open || has_p {
+                                        (
+                                            Color32::from_rgb(56, 63, 76),
+                                            Stroke::new(1.5_f32, Color32::WHITE),
+                                            Color32::WHITE,
+                                        )
+                                    } else if plus_btn.hovered() {
+                                        (
+                                            Color32::from_rgb(58, 66, 78),
+                                            Stroke::new(1.0_f32, crate::ui::theme::BORDER_STRONG),
+                                            TEXT_PRIMARY,
+                                        )
+                                    } else {
+                                        (
+                                            Color32::from_rgb(42, 49, 60),
+                                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                            TEXT_SECONDARY,
+                                        )
+                                    };
+                                    ui.painter().circle(slot.center(), 13.0, fill, stroke);
+                                    icons::paint_plus(ui.painter(), slot.center(), 11.0, col);
+                                    let plus_btn = plus_btn
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Anexar imagem, foto, vídeo ou arquivo");
+                                    if plus_btn.clicked() {
+                                        plus_open = !plus_open;
+                                        plus_clicked_this_frame = true;
+                                        ui.ctx().data_mut(|d| d.insert_temp(plus_menu_id, plus_open));
+                                    }
+                                } else if plus_open {
+                                    plus_open = false;
+                                    ui.ctx().data_mut(|d| d.insert_temp(plus_menu_id, false));
+                                }
+
+                                if plus_open && plus_slot_rect != egui::Rect::NOTHING {
+                                    let menu_w = 212.0_f32;
+                                    let menu_pos = egui::pos2(
+                                        (plus_slot_rect.left() - 4.0).max(8.0),
+                                        plus_slot_rect.top() - 8.0,
                                     );
-                                    if att_r.clicked() {
-                                        act.pick_files = true;
+                                    let area_resp = egui::Area::new(egui::Id::new("chat_plus_attach_menu"))
+                                        .order(egui::Order::Foreground)
+                                        .pivot(egui::Align2::LEFT_BOTTOM)
+                                        .fixed_pos(menu_pos)
+                                        .show(ui.ctx(), |ui| {
+                                            egui::Frame::none()
+                                                .fill(Color32::from_rgb(31, 34, 42))
+                                                .stroke(Stroke::new(1.0_f32, crate::ui::theme::BORDER_STRONG))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(egui::Margin::symmetric(6.0, 6.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(menu_w);
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    let items: [(ChatPickKind, &str, Option<&str>); 4] = [
+                                                        (ChatPickKind::Image, "Imagem", None),
+                                                        (ChatPickKind::TakePhoto, "Tirar foto", None),
+                                                        (ChatPickKind::Video, "Vídeo", Some("até 200 MB")),
+                                                        (ChatPickKind::AnyFile, "Arquivo", Some("até 200 MB")),
+                                                    ];
+                                                    for (kind, label, sub) in items {
+                                                        let row_h = if sub.is_some() { 42.0 } else { 32.0 };
+                                                        let (row_r, row_resp) = ui.allocate_exact_size(
+                                                            Vec2::new(menu_w, row_h),
+                                                            Sense::click(),
+                                                        );
+                                                        if row_resp.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                row_r,
+                                                                Rounding::same(7.0),
+                                                                Color32::from_rgb(44, 48, 59),
+                                                            );
+                                                        }
+                                                        let icon_c = egui::pos2(row_r.left() + 18.0, row_r.center().y);
+                                                        let col = if row_resp.hovered() {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            TEXT_PRIMARY
+                                                        };
+                                                        match kind {
+                                                            ChatPickKind::Image => {
+                                                                crate::ui::svg_icon::paint(
+                                                                    ui.painter(),
+                                                                    "md_outline_image",
+                                                                    crate::ui::svg_icon::MD_OUTLINE_IMAGE,
+                                                                    icon_c,
+                                                                    17.0,
+                                                                    col,
+                                                                );
+                                                            }
+                                                            ChatPickKind::TakePhoto => {
+                                                                icons::paint_camera(ui.painter(), icon_c, 16.0, col);
+                                                            }
+                                                            ChatPickKind::Video => {
+                                                                crate::ui::svg_icon::paint(
+                                                                    ui.painter(),
+                                                                    "md_outline_ondemand_video",
+                                                                    crate::ui::svg_icon::MD_OUTLINE_ONDEMAND_VIDEO,
+                                                                    icon_c,
+                                                                    17.0,
+                                                                    col,
+                                                                );
+                                                            }
+                                                            ChatPickKind::AnyFile => {
+                                                                icons::paint_paperclip(ui.painter(), icon_c, 15.0, col);
+                                                            }
+                                                        }
+                                                        let text_x = row_r.left() + 36.0;
+                                                        if let Some(sub_txt) = sub {
+                                                            ui.painter().text(
+                                                                egui::pos2(text_x, row_r.top() + 8.0),
+                                                                egui::Align2::LEFT_TOP,
+                                                                label,
+                                                                egui::FontId::proportional(13.0),
+                                                                col,
+                                                            );
+                                                            ui.painter().text(
+                                                                egui::pos2(text_x, row_r.top() + 24.0),
+                                                                egui::Align2::LEFT_TOP,
+                                                                sub_txt,
+                                                                egui::FontId::proportional(11.0),
+                                                                TEXT_MUTED,
+                                                            );
+                                                        } else {
+                                                            ui.painter().text(
+                                                                egui::pos2(text_x, row_r.center().y),
+                                                                egui::Align2::LEFT_CENTER,
+                                                                label,
+                                                                egui::FontId::proportional(13.0),
+                                                                col,
+                                                            );
+                                                        }
+                                                        if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                            act.pick_kind = Some(kind);
+                                                            ui.ctx().data_mut(|d| d.insert_temp(plus_menu_id, false));
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    // Seta triangular apontando para o "+"
+                                    let tip_x = plus_slot_rect.center().x.clamp(
+                                        area_resp.response.rect.left() + 12.0,
+                                        area_resp.response.rect.right() - 12.0,
+                                    );
+                                    let tip_y = area_resp.response.rect.bottom();
+                                    ui.painter().add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(tip_x - 6.0, tip_y - 1.0),
+                                            egui::pos2(tip_x + 6.0, tip_y - 1.0),
+                                            egui::pos2(tip_x, tip_y + 5.0),
+                                        ],
+                                        Color32::from_rgb(31, 34, 42),
+                                        Stroke::NONE,
+                                    ));
+                                    let clicked_outside = !plus_clicked_this_frame
+                                        && ui.input(|i| {
+                                            i.key_pressed(egui::Key::Escape)
+                                                || (i.pointer.any_pressed()
+                                                    && i.pointer.interact_pos().is_some_and(|p| {
+                                                        !area_resp.response.rect.contains(p)
+                                                            && !plus_slot_rect.contains(p)
+                                                    }))
+                                        });
+                                    if clicked_outside {
+                                        ui.ctx().data_mut(|d| d.insert_temp(plus_menu_id, false));
                                     }
                                 }
+
                                 (true, has_p, ca.can_gif, ca.can_custom_emoji, ca.can_image)
                             } else {
                                 (false, false, false, false, false)
@@ -1569,11 +1724,52 @@ pub fn render_chat_panel(
                             (false, false, false, false, false);
                         let _ = (can_gif_here, can_emoji_here, can_attach_here);
 
+                        #[cfg(feature = "mod_chat_avancado")]
+                        let ctrl_v_pressed = can_chat
+                            && can_attach_here
+                            && {
+                                let egui_paste = ui.input(|i| {
+                                    (i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+                                        || i.events.iter().any(|e| match e {
+                                            egui::Event::Paste(s) => s.is_empty(),
+                                            egui::Event::Key {
+                                                key: egui::Key::V,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } => modifiers.ctrl,
+                                            _ => false,
+                                        })
+                                });
+                                #[cfg(target_os = "windows")]
+                                let win32_paste = {
+                                    let win_focused = ui.input(|i| i.focused);
+                                    let combo_now = if win_focused {
+                                        unsafe {
+                                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                                            let ctrl_down = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                                            let v_down = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
+                                            ctrl_down && v_down
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let edge_id = egui::Id::new("chat_win32_ctrl_v_prev");
+                                    let prev: bool = ui.ctx().data(|d| d.get_temp(edge_id)).unwrap_or(false);
+                                    ui.ctx().data_mut(|d| d.insert_temp(edge_id, combo_now));
+                                    combo_now && !prev
+                                };
+                                #[cfg(not(target_os = "windows"))]
+                                let win32_paste = false;
+                                egui_paste || win32_paste
+                            };
+
                         let right_reserve = if show_adv_btns { 112.0 } else { 84.0 };
                         let edit_w = (ui.available_width() - right_reserve).max(52.0);
                         let resp = ui.add_enabled(
                             can_chat,
                             egui::TextEdit::singleline(draft)
+                                .id(egui::Id::new("golive_room_chat_draft"))
                                 .frame(false)
                                 .desired_width(edit_w)
                                 .font(egui::FontId::proportional(14.0))
@@ -1584,6 +1780,10 @@ pub fn render_chat_panel(
                                     "Chat desativado nesta sala"
                                 }),
                         );
+                        #[cfg(feature = "mod_chat_avancado")]
+                        if ctrl_v_pressed && (resp.has_focus() || !ui.ctx().wants_keyboard_input()) {
+                            act.paste_clipboard = true;
+                        }
 
                         let now_typing = !draft.trim().is_empty();
                         if now_typing != *was_typing {
@@ -1684,8 +1884,9 @@ pub fn render_chat_panel(
                             gif_resp.on_hover_text("Adicionar GIF (requer modificacao Chat avancado)");
                         }
 
-                        let enter =
-                            can_chat && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = can_chat
+                            && (resp.lost_focus() || resp.has_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let has_text = !draft.trim().is_empty();
                         let can_send = can_chat && (has_text || has_pending);
                         // Enviar: h-9 w-9 rounded-[0.75rem]; claro (zinc-50) quando da para enviar.

@@ -165,12 +165,26 @@ impl VideoRenderPolicyMap {
     }
 
     pub fn get_or_create(&self, channel: &str, peer_id: &str) -> Arc<AtomicU8> {
+        self.get_or_create_with_default(channel, peer_id, VIEW_POLICY_HIDDEN)
+    }
+
+    pub fn get_or_create_with_default(
+        &self,
+        channel: &str,
+        peer_id: &str,
+        default_mode: u8,
+    ) -> Arc<AtomicU8> {
         let key = (channel.to_string(), peer_id.to_string());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(key)
-            .or_insert_with(|| Arc::new(AtomicU8::new(VIEW_POLICY_HIDDEN)))
+            .or_insert_with(|| Arc::new(AtomicU8::new(default_mode)))
             .clone()
+    }
+
+    pub fn keys(&self) -> Vec<(String, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
     }
 
     pub fn set(&self, channel: &str, peer_id: &str, mode: u8) {
@@ -996,7 +1010,7 @@ async fn create_peer_connection(
 
 /// Cria uma `RTCPeerConnection` dedicada (DataChannels de Controle Remoto) reusando o mesmo
 /// pipeline ICE/STUN/TURN do WebRTC principal.
-#[cfg(feature = "mod_controle_remoto")]
+#[cfg(any(feature = "mod_controle_remoto", feature = "mod_camera_celular"))]
 pub async fn create_rc_peer_connection(
     ice_servers: &[IceServerConfig],
 ) -> Option<Arc<RTCPeerConnection>> {
@@ -3359,8 +3373,12 @@ async fn handle_signal(
                                     let needs_pli = Arc::new(AtomicBool::new(true));
                                     let needs_pli_dec = needs_pli.clone();
                                     let cnt_dec = cnt_trk.clone();
-                                    let policy_flag =
-                                        policy_map_dec.get_or_create(&ch_dec, &peer_dec);
+                                    let policy_flag = policy_map_dec.get_or_create_with_default(
+                                        &ch_dec,
+                                        &peer_dec,
+                                        VIEW_POLICY_GRID_MULTI,
+                                    );
+                                    ctx_trk.request_repaint();
                                     let policy_rtp = policy_flag.clone();
                                     let ch_rtp = ch_trk.clone();
                                     let peer_rtp = peer_trk.clone();

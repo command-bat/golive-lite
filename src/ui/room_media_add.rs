@@ -72,6 +72,7 @@ fn origin_button(ui: &mut egui::Ui, w: f32, label: &str, selected: bool, accent:
         "YouTube" => svg_icon::paint_vb(p, "fa_youtube", svg_icon::FA_YOUTUBE, (576.0, 512.0), ic, 16.0, txt),
         "Twitch" => svg_icon::paint_vb(p, "fa_twitch", svg_icon::FA_TWITCH, (512.0, 512.0), ic, 16.0, txt),
         "Kick" => svg_icon::paint(p, "si_kick", svg_icon::SI_KICK, ic, 15.0, txt),
+        "Arquivo" => svg_icon::paint(p, "md_folder", svg_icon::MD_OUTLINE_ONDEMAND_VIDEO, ic, 16.0, txt),
         _ => svg_icon::paint_vb(p, "fa_spotify", svg_icon::FA_SPOTIFY, (496.0, 512.0), ic, 16.0, txt),
     }
     p.text(pos2(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), txt);
@@ -88,14 +89,16 @@ pub fn render_add_media_popup(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         app.room_media_add = None;
         return;
     }
-    let has_account = app.logged_account.is_some();
-    let replacing = app.room_music.is_some();
-    let auth_token = app.config.account_token.clone().or_else(|| app.config.guest_token.clone());
-    let Some(st) = app.room_media_add.as_mut() else {
-        return;
-    };
+    let mut start_local_files: Option<(bool, &'static str)> = None;
     let mut open = true;
     let mut cmds: Vec<Value> = Vec::new();
+    {
+        let has_account = app.logged_account.is_some();
+        let replacing = app.room_music.is_some();
+        let auth_token = app.config.account_token.clone().or_else(|| app.config.guest_token.clone());
+        let Some(st) = app.room_media_add.as_mut() else {
+            return;
+        };
     let music = st.popup == AddMediaPopup::Music;
 
     while let Ok(res) = st.rx.try_recv() {
@@ -172,12 +175,17 @@ pub fn render_add_media_popup(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let opts: &[(&str, &'static str, Color32)] = if music {
-                        &[("YouTube", "youtube", RED), ("Spotify", "spotify", Color32::from_rgb(16, 185, 129))]
+                        &[
+                            ("YouTube", "youtube", RED),
+                            ("Spotify", "spotify", Color32::from_rgb(16, 185, 129)),
+                            ("Arquivo", "file", EMERALD),
+                        ]
                     } else {
                         &[
                             ("YouTube", "youtube", RED),
                             ("Twitch", "twitch", Color32::from_rgb(0x91, 0x46, 0xFF)),
                             ("Kick", "kick", Color32::from_rgb(0x53, 0xFC, 0x18)),
+                            ("Arquivo", "file", EMERALD),
                         ]
                     };
                     let w = (288.0 - 8.0 * (opts.len() as f32 - 1.0)) / opts.len() as f32;
@@ -186,7 +194,7 @@ pub fn render_add_media_popup(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                             st.kind = k;
                             st.error = None;
                             // As lives da Twitch/Kick sempre mostram os controles do player.
-                            if !music && *k != "youtube" {
+                            if !music && *k != "youtube" && *k != "file" {
                                 st.control = "anyone";
                             }
                         }
@@ -222,8 +230,38 @@ pub fn render_add_media_popup(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
             });
 
             let spotify = music && st.kind == "spotify";
+            let is_file = st.kind == "file";
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+                if is_file {
+                    small_label(
+                        ui,
+                        if music {
+                            "Selecione arquivos de áudio (.mp3, .wav, .ogg, .flac) do computador para tocar direto na chamada."
+                        } else {
+                            "Selecione um ou mais vídeos (.mp4, .mkv, .webm) ou áudios do computador para transmitir para a sala."
+                        },
+                    );
+                    if let Some(ref e) = st.error {
+                        ui.label(RichText::new(e).size(12.0).color(Color32::from_rgb(239, 68, 68)));
+                    }
+                    let btn_col = if music { EMERALD } else { ZINC_50 };
+                    let txt_col = if music { Color32::WHITE } else { ZINC_950 };
+                    if crate::ui::theme::centered_button(
+                        ui,
+                        vec2(288.0, 36.0),
+                        "Escolher arquivo(s) do computador",
+                        13.5,
+                        btn_col,
+                        txt_col,
+                        Stroke::NONE,
+                        8.0,
+                        true,
+                    ) {
+                        let mode_ctrl = if st.control == "anyone" { "anyone" } else { "owner" };
+                        start_local_files = Some((music, mode_ctrl));
+                    }
+                } else {
                 small_label(
                     ui,
                     if !music {
@@ -303,8 +341,27 @@ pub fn render_add_media_popup(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                         }
                     }
                 }
+                }
             });
         });
+    }
+
+    if let Some((is_music, ctrl)) = start_local_files {
+        let paths = crate::media::local_media_player::pick_local_media_files(is_music);
+        if !paths.is_empty() {
+            let mode = if is_music { "music" } else { "video" };
+            match app.start_local_media_files(paths, mode, ctrl) {
+                Ok(_) => {
+                    open = false;
+                }
+                Err(e) => {
+                    if let Some(ref mut st) = app.room_media_add {
+                        st.error = Some(e);
+                    }
+                }
+            }
+        }
+    }
 
     if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.room_media_add = None;

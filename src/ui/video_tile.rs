@@ -72,6 +72,33 @@ pub struct TileInteraction {
     pub annotate_draw: Option<egui::Response>,
     pub toggle_annotate: bool,
     pub reconnect_stream: bool,
+    pub close_embed: bool,
+    pub transport_action: Option<MediaTransportAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaTransportView {
+    pub playing: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub index: usize,
+    pub count: usize,
+    pub can_control: bool,
+    pub control_mode_anyone: bool,
+    pub can_toggle_lock: bool,
+    pub show_opt_in_watch: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaTransportAction {
+    TogglePlay,
+    Seek(f64),
+    Skip(f64),
+    Prev,
+    Next,
+    ToggleLock,
+    StopOrRemove,
+    OptInWatch,
 }
 
 impl Default for TileInteraction {
@@ -104,7 +131,21 @@ impl Default for TileInteraction {
             annotate_draw: None,
             toggle_annotate: false,
             reconnect_stream: false,
+            close_embed: false,
+            transport_action: None,
         }
+    }
+}
+
+pub(crate) fn format_mm_ss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 
@@ -113,6 +154,8 @@ pub struct VideoTileViewModel<'a> {
     pub title: &'a str,
     pub badge: &'a str,
     pub texture: Option<&'a egui::TextureHandle>,
+    pub fallback_texture: Option<egui::TextureId>,
+    pub fallback_tex_size: Option<Vec2>,
     pub is_self: bool,
     pub is_focused: bool,
     pub is_hyperfocused: bool,
@@ -122,6 +165,7 @@ pub struct VideoTileViewModel<'a> {
     pub preview_paused_eco: bool,
     pub is_resuming: bool,
     pub is_ad_paused: bool,
+    pub embed_active: bool,
     pub placeholder_note: Option<&'a str>,
     pub muted: bool,
     pub volume: f32,
@@ -150,6 +194,7 @@ pub struct VideoTileViewModel<'a> {
     pub annotate_layer: bool,
     /// `Some(active)` mostra o botao de lapis na midia; `None` omite.
     pub annotate_button: Option<bool>,
+    pub transport: Option<MediaTransportView>,
 }
 
 /// Pinta a textura de video aplicando orientacao (0/90/180/270 + espelhamento) e zoom.
@@ -316,6 +361,18 @@ fn render_video_tile_inner(
                     }
                 });
             });
+        } else if vm.embed_active {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(9, 11, 16));
+            if let Some(note) = vm.placeholder_note {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    note,
+                    egui::FontId::proportional(12.5),
+                    TEXT_SECONDARY,
+                );
+            }
         } else if vm.preview_paused_eco {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.vertical_centered(|ui| {
@@ -408,12 +465,69 @@ fn render_video_tile_inner(
                     ));
                 }
             }
+        } else if let Some(tid) = vm.fallback_texture {
+            let tsz = vm.fallback_tex_size.unwrap_or(Vec2::new(16.0, 9.0));
+            paint_video_texture_transformed(
+                ui.painter(),
+                rect,
+                tid,
+                tsz,
+                vm.orientation,
+                vm.zoom,
+            );
+            ui.painter().rect_filled(
+                rect,
+                Rounding::same(8.0),
+                Color32::from_rgba_unmultiplied(7, 9, 13, 130),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            child.vertical_centered(|ui| {
+                ui.add_space(((rect.height() - 88.0).max(0.0) * 0.45).max(34.0));
+                if let Some(note) = vm.placeholder_note {
+                    ui.label(RichText::new(note).size(12.5).semibold().color(Color32::WHITE));
+                    ui.add_space(6.0);
+                }
+                if vm.transport.as_ref().is_some_and(|t| t.show_opt_in_watch) {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Abrir embed (aviso RAM/CPU)")
+                                    .size(12.0)
+                                    .semibold()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(EMERALD)
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        action.transport_action = Some(MediaTransportAction::OptInWatch);
+                    }
+                }
+            });
         } else if let Some(note) = vm.placeholder_note {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             child.vertical_centered(|ui| {
                 ui.add_space(((rect.height() - 62.0).max(0.0) * 0.5).max(36.0));
                 ui.label(RichText::new(note).size(12.5).color(TEXT_SECONDARY));
-                if !vm.is_self {
+                if vm.transport.as_ref().is_some_and(|t| t.show_opt_in_watch) {
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Abrir embed (aviso RAM/CPU)")
+                                    .size(12.0)
+                                    .semibold()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(EMERALD)
+                            .rounding(Rounding::same(8.0)),
+                        )
+                        .clicked()
+                    {
+                        action.transport_action = Some(MediaTransportAction::OptInWatch);
+                    }
+                } else if !vm.is_self && vm.transport.is_none() {
                     ui.add_space(6.0);
                     if ui
                         .add(
@@ -503,6 +617,26 @@ fn render_video_tile_inner(
             }
         }
 
+        if vm.embed_active {
+            let lbl = if compact { "Fechar" } else { "Fechar embed" };
+            let cr = tl_ui.add(
+                egui::Button::new(
+                    RichText::new(lbl)
+                        .size(if compact { 10.5 } else { 11.0 })
+                        .semibold()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 228))
+                .rounding(Rounding::same(6.0))
+                .min_size(Vec2::new(if compact { 52.0 } else { 90.0 }, btn_d)),
+            );
+            overlay_interacted |= cr.hovered() || cr.clicked();
+            left_used_w += cr.rect.width() + gap;
+            if cr.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                action.close_embed = true;
+            }
+        }
+
         if vm.is_recording_this_tile {
             let mins = vm.recording_elapsed_secs / 60;
             let secs = vm.recording_elapsed_secs % 60;
@@ -557,7 +691,11 @@ fn render_video_tile_inner(
                 &mut ov_ui,
                 btn_d,
                 Color32::from_rgba_unmultiplied(220, 38, 38, 225),
-                "Parar de compartilhar esta tela/janela",
+                if vm.transport.is_some() {
+                    "Remover esta mídia da sala"
+                } else {
+                    "Parar de compartilhar esta tela/janela"
+                },
                 |p, c, col| icons::paint_stop_square(p, c, icon_sz, col),
                 Color32::WHITE,
             );
@@ -565,7 +703,7 @@ fn render_video_tile_inner(
             if sr.clicked() {
                 action.stop_self_share = true;
             }
-        } else {
+        } else if vm.transport.as_ref().is_none_or(|t| !t.show_opt_in_watch) {
             let lr = icons::media_overlay_circle_button(
                 &mut ov_ui,
                 btn_d,
@@ -810,13 +948,21 @@ fn render_video_tile_inner(
             }
         }
 
-        // 2.11 Controle Remoto (mod_controle_remoto, apenas em midias remotas)
+        // 2.11 Controle Remoto (mod_controle_remoto, apenas em midias remotas que aceitam controle)
         if vm.show_remote_ctrl_button && !vm.is_self && !vm.is_stopped_by_us {
             let rcr = icons::media_overlay_circle_button(
                 &mut ov_ui,
                 btn_d,
-                if vm.remote_ctrl_active { EMERALD } else { dark_circle },
-                "Controle remoto desta tela",
+                if vm.remote_ctrl_active {
+                    EMERALD
+                } else {
+                    Color32::from_rgb(37, 99, 235)
+                },
+                if vm.remote_ctrl_active {
+                    "Encerrar / cancelar controle remoto"
+                } else {
+                    "Pedir controle remoto desta tela"
+                },
                 |p, c, col| icons::paint_remote_mouse(p, c, icon_sz, col),
                 Color32::WHITE,
             );
@@ -880,10 +1026,11 @@ fn render_video_tile_inner(
         }
 
         // 3. Canto inferior direito sobre a midia: Anotar na tela + Reagir
+        let bottom_pad = if vm.transport.is_some() { 48.0 } else { 8.0 };
         if (vm.annotate_button.is_some() || vm.show_reaction_btn) && !vm.is_stopped_by_us {
             let br_rect = Rect::from_min_max(
-                pos2(rect.left() + 8.0, rect.bottom() - btn_d - 8.0),
-                pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+                pos2(rect.left() + 8.0, rect.bottom() - btn_d - bottom_pad),
+                pos2(rect.right() - 8.0, rect.bottom() - bottom_pad),
             );
             let mut br_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -1068,6 +1215,129 @@ fn render_video_tile_inner(
             }) {
                 action.close_reaction_picker = true;
             }
+        }
+
+        // 4. Barra inferior de transporte sobre midia local / fonte de video (Fase B)
+        if let Some(ref tr) = vm.transport.as_ref().filter(|_| !vm.embed_active) {
+            let bar_h = 34.0;
+            let bar_rect = Rect::from_min_max(
+                pos2(rect.left() + 8.0, (rect.bottom() - bar_h - 6.0).max(rect.top() + 36.0)),
+                pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+            );
+            let mut tr_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let bar_resp = egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(15, 18, 25, 228))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                .show(&mut tr_ui, |ui| {
+                    ui.set_width((bar_rect.width() - 16.0).max(60.0));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if tr.can_control {
+                        if tr.count > 1 && ui.small_button("◀").on_hover_text("Faixa anterior").clicked() {
+                            action.transport_action = Some(MediaTransportAction::Prev);
+                        }
+                        if ui.small_button("-10s").on_hover_text("Voltar 10 segundos").clicked() {
+                            action.transport_action = Some(MediaTransportAction::Skip(-10.0));
+                        }
+                        let play_lbl = if tr.playing { "⏸" } else { "▶" };
+                        let play_btn = egui::Button::new(
+                            RichText::new(play_lbl).size(11.5).semibold().color(Color32::WHITE),
+                        )
+                        .fill(if tr.playing { EMERALD } else { BG_ELEVATED })
+                        .min_size(Vec2::new(26.0, 22.0));
+                        if ui.add(play_btn).on_hover_text(if tr.playing { "Pausar" } else { "Reproduzir" }).clicked() {
+                            action.transport_action = Some(MediaTransportAction::TogglePlay);
+                        }
+                        if ui.small_button("+10s").on_hover_text("Avançar 10 segundos").clicked() {
+                            action.transport_action = Some(MediaTransportAction::Skip(10.0));
+                        }
+                        if tr.count > 1 && ui.small_button("▶|").on_hover_text("Próxima faixa").clicked() {
+                            action.transport_action = Some(MediaTransportAction::Next);
+                        }
+                    }
+
+                    let drag_id = egui::Id::new(("tile_seek_drag", vm.tile_id));
+                    let mut bar_interacting = false;
+                    let mut seek_pos = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f64>(drag_id))
+                        .unwrap_or_else(|| tr.position_secs)
+                        .clamp(0.0, tr.duration_secs.max(0.0));
+
+                    let dur_label = if tr.duration_secs > 0.5 {
+                        format!("{}/{}", format_mm_ss(seek_pos), format_mm_ss(tr.duration_secs))
+                    } else {
+                        format_mm_ss(tr.position_secs)
+                    };
+                    ui.label(RichText::new(dur_label).size(10.5).color(TEXT_SECONDARY));
+
+                    if tr.can_control && tr.duration_secs > 0.5 && ui.available_width() > 96.0 {
+                        let sl_w = (ui.available_width() - if tr.can_toggle_lock { 66.0 } else { 36.0 }).max(40.0);
+                        ui.spacing_mut().slider_width = sl_w;
+                        let sl = ui.add(
+                            egui::Slider::new(&mut seek_pos, 0.0..=tr.duration_secs)
+                                .show_value(false),
+                        );
+                        bar_interacting |= sl.hovered() || sl.dragged() || sl.changed();
+                        if sl.dragged() {
+                            ui.ctx().data_mut(|d| d.insert_temp(drag_id, seek_pos));
+                        } else if sl.drag_stopped() || sl.changed() {
+                            ui.ctx().data_mut(|d| d.remove::<f64>(drag_id));
+                            action.transport_action = Some(MediaTransportAction::Seek(seek_pos));
+                        }
+                    } else {
+                        ui.ctx().data_mut(|d| d.remove::<f64>(drag_id));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if tr.can_control {
+                            let rm = egui::Button::new(
+                                RichText::new("✕").size(11.0).color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(185, 28, 28, 220))
+                            .min_size(Vec2::new(22.0, 22.0));
+                            if ui.add(rm).on_hover_text("Remover mídia").clicked() {
+                                action.transport_action = Some(MediaTransportAction::StopOrRemove);
+                            }
+                        }
+                        if tr.can_toggle_lock {
+                            let lock_txt = if tr.control_mode_anyone { "Livre" } else { "Só eu" };
+                            let lock_tip = if tr.control_mode_anyone {
+                                "Qualquer pessoa pode controlar (clique para restringir)"
+                            } else {
+                                "Só quem adicionou pode controlar (clique para liberar)"
+                            };
+                            if ui.small_button(lock_txt).on_hover_text(lock_tip).clicked() {
+                                action.transport_action = Some(MediaTransportAction::ToggleLock);
+                            }
+                        }
+                        if tr.show_opt_in_watch {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Assistir").size(10.5).color(Color32::WHITE))
+                                        .fill(EMERALD)
+                                        .min_size(Vec2::new(56.0, 22.0)),
+                                )
+                                .on_hover_text("Abrir player com aviso de uso de RAM/CPU")
+                                .clicked()
+                            {
+                                action.transport_action = Some(MediaTransportAction::OptInWatch);
+                            }
+                        }
+                    });
+                    bar_interacting
+                });
+            overlay_interacted |= bar_resp.response.hovered()
+                || bar_resp.response.clicked()
+                || bar_resp.response.contains_pointer()
+                || bar_resp.inner;
         }
 
         if !vm.floating_reactions.is_empty() {

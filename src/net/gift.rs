@@ -33,6 +33,7 @@ pub struct GiftCharge {
     pub gift_id: String,
     pub qr_code: Option<String>,
     pub qr_code_base64: Option<String>,
+    pub qr_code_image_url: Option<String>,
     pub code: Option<String>,
 }
 
@@ -279,6 +280,7 @@ pub fn start_pix(
                 gift_id: s(&v, "giftId"),
                 qr_code: v.get("qrCode").and_then(|x| x.as_str()).map(str::to_string),
                 qr_code_base64: v.get("qrCodeBase64").and_then(|x| x.as_str()).map(str::to_string),
+                qr_code_image_url: v.get("qrCodeImageUrl").and_then(|x| x.as_str()).map(str::to_string),
                 code: v.get("code").and_then(|x| x.as_str()).map(str::to_string),
             })
         };

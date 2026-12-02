@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::{
-    signaling_ws_url, AppConfig, MOD_AMIGOS, MOD_CHAT_AVANCADO, MOD_CONTROLE_REMOTO,
-    MOD_FERRAMENTAS, MOD_GRAVACAO, MOD_GRUPOS, MOD_LOJA, MOD_MENSAGENS, MOD_MIDIA_SALA,
-    MOD_PAGINAS_GOLIVE, MOD_PERFIL, MOD_PERMISSOES_CHAMADA, MOD_TEMAS,
+    signaling_ws_url, AppConfig, MOD_AMIGOS, MOD_ATALHOS, MOD_CAMERA_CELULAR, MOD_CHAT_AVANCADO,
+    MOD_CONTROLE_REMOTO, MOD_DISCORD_RPC, MOD_EFEITOS_CAMERA, MOD_EFEITOS_SONOROS, MOD_FERRAMENTAS,
+    MOD_GRAVACAO, MOD_GRUPOS, MOD_LOJA, MOD_MENSAGENS, MOD_MIDIA_SALA, MOD_MODO_STREAMER,
+    MOD_PAGINAS_GOLIVE, MOD_PERFIL, MOD_PERMISSOES_CHAMADA, MOD_TELAS_COMPLETAS, MOD_TEMAS,
 };
 use crate::media::audio::{CapturedAudioFrame, MicCapture};
 use crate::media::audio_mixer::AudioMixer;
-use crate::media::camera_capture::CameraCapturer;
+use crate::media::camera_capture::{list_cameras, CameraCapturer, CameraDevice};
 use crate::media::codecs::H264VideoEncoder;
 use crate::media::gpu_capture::{try_run_gpu_screen_pipeline, GpuCaptureConfig, GpuCaptureSource};
 use crate::media::screen_capture::{
@@ -348,11 +349,11 @@ pub struct ActiveScreenWorker {
     audio_join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-struct CapturedScreenTick {
-    slot: String,
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
+pub(crate) struct CapturedScreenTick {
+    pub(crate) slot: String,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) rgba: Vec<u8>,
 }
 
 #[cfg(feature = "mod_perfil")]
@@ -557,7 +558,7 @@ pub struct GoLiveLiteApp {
     tray: TrayController,
     tray_rx: mpsc::UnboundedReceiver<TrayEvent>,
     force_quit_requested: bool,
-    window_hidden: bool,
+    pub window_hidden: bool,
 
     // Audio
     pub mic: Arc<MicCapture>,
@@ -583,13 +584,16 @@ pub struct GoLiveLiteApp {
     pub share_thumb_textures: HashMap<String, egui::TextureHandle>,
     share_thumb_gen: Arc<AtomicU64>,
     pub active_screen_slots: Vec<ActiveScreenWorker>,
-    audio_bus: AudioFanoutBus,
-    video_bus: VideoFanoutBus,
+    pub(crate) audio_bus: AudioFanoutBus,
+    pub(crate) video_bus: VideoFanoutBus,
     remote_video_mailbox: RemoteVideoMailbox,
-    local_preview_mailbox: Arc<std::sync::Mutex<HashMap<String, CapturedScreenTick>>>,
+    pub(crate) local_preview_mailbox: Arc<std::sync::Mutex<HashMap<String, CapturedScreenTick>>>,
     pub cached_mic_devices: Vec<String>,
     pub cached_speaker_devices: Vec<String>,
+    pub cached_camera_devices: Vec<CameraDevice>,
     pub camera_active: bool,
+    #[cfg(feature = "mod_chat_avancado")]
+    pub pending_chat_photo: bool,
     camera_stop_flag: Option<Arc<AtomicBool>>,
     camera_join_handle: Option<std::thread::JoinHandle<()>>,
 
@@ -615,9 +619,16 @@ pub struct GoLiveLiteApp {
     pub participant_menu_pos: Option<egui::Pos2>,
     pub show_mic_popover: bool,
     pub show_speaker_popover: bool,
+    pub show_camera_popover: bool,
     pub show_share_settings_modal: bool,
     pub show_stream_quality_modal: bool,
     pub show_stop_screens_popover: bool,
+    #[cfg(feature = "mod_midia_sala")]
+    pub pending_embed_watch: Option<crate::ui::embed_player::PendingEmbedWatch>,
+    #[cfg(feature = "mod_midia_sala")]
+    pub embed_player: Option<crate::ui::embed_player::InAppEmbedPlayer>,
+    #[cfg(feature = "mod_midia_sala")]
+    pub embed_player_error: Option<String>,
     #[cfg(feature = "mod_permissoes_chamada")]
     pub manage_room_mod: Option<Box<ManageRoomModState>>,
     #[cfg(feature = "mod_ferramentas")]
@@ -631,6 +642,7 @@ pub struct GoLiveLiteApp {
     pub themes_mod: Option<Box<crate::ui::themes_view::ThemesState>>,
     pub pro_page: Option<Box<crate::ui::pro_view::ProPageState>>,
     pub gift: Option<Box<crate::ui::gift_view::GiftState>>,
+    pub gift_toast: Option<crate::ui::gift_view::GiftToast>,
     #[cfg(feature = "mod_loja")]
     pub store_mod: Option<Box<crate::ui::store_view::StoreState>>,
     #[cfg(feature = "mod_paginas_golive")]
@@ -651,10 +663,33 @@ pub struct GoLiveLiteApp {
     pub room_media_mod: Option<Box<crate::ui::room_media_view::RoomMediaModState>>,
     #[cfg(feature = "mod_midia_sala")]
     pub room_media_add: Option<Box<crate::ui::room_media_add::AddMediaState>>,
+    #[cfg(feature = "mod_midia_sala")]
+    pub local_media: Option<Box<crate::media::local_media_player::LocalMediaManager>>,
     #[cfg(feature = "mod_controle_remoto")]
     pub remote_ctrl_mod: Option<Box<crate::ui::remote_ctrl_view::RemoteCtrlModState>>,
     #[cfg(feature = "mod_chat_avancado")]
     pub chat_adv: Option<Box<crate::ui::chat_adv_view::ChatAdvState>>,
+    #[cfg(feature = "mod_modo_streamer")]
+    pub streamer_mod: Option<Box<crate::ui::streamer_mode_modal::StreamerModeModState>>,
+    #[cfg(feature = "mod_atalhos")]
+    pub shortcuts_mod: Option<Box<crate::ui::shortcuts_modal::ShortcutsModState>>,
+    #[cfg(feature = "mod_efeitos_sonoros")]
+    pub sound_fx: Option<Box<crate::media::sound_effects::SoundEffectsState>>,
+    #[cfg(feature = "mod_efeitos_sonoros")]
+    pub stream_summary: Option<Box<crate::ui::stream_summary_modal::StreamSummaryTracker>>,
+    #[cfg(feature = "mod_discord_rpc")]
+    pub discord_rpc_mod: Option<Box<crate::net::discord_rpc::DiscordRpcState>>,
+    pub show_discord_rpc_modal: bool,
+    #[cfg(feature = "mod_efeitos_camera")]
+    pub camera_effects_mod: Option<Box<crate::ui::camera_effects_panel::CameraEffectsModState>>,
+    #[cfg(feature = "mod_camera_celular")]
+    pub phone_cam_mod: Option<Box<crate::net::phone_camera::PhoneCamModState>>,
+    #[cfg(feature = "mod_camera_celular")]
+    pub phone_cam_video_active: Arc<AtomicBool>,
+    #[cfg(feature = "mod_camera_celular")]
+    pub phone_cam_mic_active: Arc<AtomicBool>,
+    #[cfg(feature = "mod_telas_completas")]
+    pub native_pages_mod: Option<Box<crate::ui::native_pages_view::NativePagesState>>,
     pub shared_want_mods: Arc<AtomicBool>,
     pub shared_installed_mods: Arc<std::sync::Mutex<Vec<String>>>,
     pub mod_catalog: Vec<crate::net::updater::RemoteModCatalogItem>,
@@ -740,6 +775,8 @@ impl GoLiveLiteApp {
         mic.state
             .ptt_vk
             .store(config.push_to_talk_vk as u32, Ordering::Relaxed);
+        mic.state
+            .set_noise_suppression(config.noise_suppression_enabled);
 
         let keyframe_signals = new_keyframe_signals();
         let policy_map = VideoRenderPolicyMap::new();
@@ -964,7 +1001,10 @@ impl GoLiveLiteApp {
             local_preview_mailbox,
             cached_mic_devices: Vec::new(),
             cached_speaker_devices: Vec::new(),
+            cached_camera_devices: Vec::new(),
             camera_active: false,
+            #[cfg(feature = "mod_chat_avancado")]
+            pending_chat_photo: false,
             camera_stop_flag: None,
             camera_join_handle: None,
             left_sidebar_collapsed: false,
@@ -987,9 +1027,16 @@ impl GoLiveLiteApp {
             participant_menu_pos: None,
             show_mic_popover: false,
             show_speaker_popover: false,
+            show_camera_popover: false,
             show_share_settings_modal: false,
             show_stream_quality_modal: false,
             show_stop_screens_popover: false,
+            #[cfg(feature = "mod_midia_sala")]
+            pending_embed_watch: None,
+            #[cfg(feature = "mod_midia_sala")]
+            embed_player: None,
+            #[cfg(feature = "mod_midia_sala")]
+            embed_player_error: None,
             #[cfg(feature = "mod_permissoes_chamada")]
             manage_room_mod: if enable_perms_mod {
                 Some(Box::new(ManageRoomModState::new()))
@@ -1014,6 +1061,7 @@ impl GoLiveLiteApp {
             themes_mod: None,
             pro_page: None,
             gift: None,
+            gift_toast: None,
             #[cfg(feature = "mod_loja")]
             store_mod: None,
             #[cfg(feature = "mod_paginas_golive")]
@@ -1031,10 +1079,33 @@ impl GoLiveLiteApp {
             room_media_mod: None,
             #[cfg(feature = "mod_midia_sala")]
             room_media_add: None,
+            #[cfg(feature = "mod_midia_sala")]
+            local_media: None,
             #[cfg(feature = "mod_controle_remoto")]
             remote_ctrl_mod: None,
             #[cfg(feature = "mod_chat_avancado")]
             chat_adv: None,
+            #[cfg(feature = "mod_modo_streamer")]
+            streamer_mod: None,
+            #[cfg(feature = "mod_atalhos")]
+            shortcuts_mod: None,
+            #[cfg(feature = "mod_efeitos_sonoros")]
+            sound_fx: None,
+            #[cfg(feature = "mod_efeitos_sonoros")]
+            stream_summary: None,
+            #[cfg(feature = "mod_discord_rpc")]
+            discord_rpc_mod: None,
+            show_discord_rpc_modal: false,
+            #[cfg(feature = "mod_efeitos_camera")]
+            camera_effects_mod: None,
+            #[cfg(feature = "mod_camera_celular")]
+            phone_cam_mod: None,
+            #[cfg(feature = "mod_camera_celular")]
+            phone_cam_video_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "mod_camera_celular")]
+            phone_cam_mic_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "mod_telas_completas")]
+            native_pages_mod: None,
             shared_want_mods,
             shared_installed_mods,
             mod_catalog: Vec::new(),
@@ -1253,6 +1324,7 @@ impl GoLiveLiteApp {
         self.refresh_share_sources();
         self.show_mic_popover = false;
         self.show_speaker_popover = false;
+        self.show_camera_popover = false;
         self.show_stop_screens_popover = false;
         self.show_stream_quality_modal = false;
         self.show_share_settings_modal = true;
@@ -1489,6 +1561,9 @@ impl GoLiveLiteApp {
         let _ = self.sig_tx.send(SignalingCommand::JoinRoom {
             room: handle.clone(),
             confirm_device: false,
+            streamer_mode: self.has_modification(MOD_MODO_STREAMER)
+                && self.logged_account.is_some()
+                && self.config.streamer_mode,
         });
         self.current_room = Some(handle);
     }
@@ -1551,13 +1626,42 @@ impl GoLiveLiteApp {
             self.send_ws_json(notice);
         }
         #[cfg(feature = "mod_midia_sala")]
+        {
+            self.pending_embed_watch = None;
+            self.embed_player_error = None;
+            if let Some(mut ep) = self.embed_player.take() {
+                ep.close();
+            }
+        }
+        #[cfg(feature = "mod_midia_sala")]
         if let Some(ref mut rm) = self.room_media_mod {
             rm.open = false;
+        }
+        #[cfg(feature = "mod_midia_sala")]
+        if let Some(mut lm) = self.local_media.take() {
+            lm.stop_all(&self.webrtc_tx, &self.mixer, &self.local_preview_mailbox);
+        }
+        #[cfg(feature = "mod_efeitos_camera")]
+        if let Some(ref mut fx) = self.camera_effects_mod {
+            fx.open = false;
+        }
+        #[cfg(feature = "mod_camera_celular")]
+        if let Some(ref mut pc) = self.phone_cam_mod {
+            pc.open = false;
+            if pc.stream_active {
+                pc.stop_phone_stream();
+            }
+            self.phone_cam_video_active.store(false, Ordering::Release);
+            self.phone_cam_mic_active.store(false, Ordering::Release);
         }
         #[cfg(feature = "mod_controle_remoto")]
         if let Some(ref mut rc) = self.remote_ctrl_mod {
             rc.open = false;
             rc.role = crate::net::remote_ctrl::RemoteControlRole::Idle;
+        }
+        #[cfg(feature = "mod_mensagens")]
+        if let Some(ref mut dm) = self.dm_mod {
+            dm.ongoing_dm_call = None;
         }
         #[cfg(feature = "mod_chat_avancado")]
         if let Some(ref mut ca) = self.chat_adv {
@@ -2231,13 +2335,96 @@ impl GoLiveLiteApp {
 
     pub fn toggle_camera(&mut self) {
         if self.camera_active {
+            #[cfg(feature = "mod_camera_celular")]
+            if self.phone_cam_video_active.load(Ordering::Relaxed) {
+                if let Some(ref mut pc) = self.phone_cam_mod {
+                    pc.stop_phone_stream();
+                }
+                self.deactivate_phone_camera_source();
+                return;
+            }
             self.stop_camera();
         } else {
             self.start_camera();
         }
     }
 
+    pub fn select_camera_index(&mut self, index: usize) {
+        self.config.selected_camera_index = index;
+        self.config.save();
+        #[cfg(feature = "mod_camera_celular")]
+        if self.phone_cam_video_active.load(Ordering::Relaxed) {
+            if let Some(ref mut pc) = self.phone_cam_mod {
+                pc.stop_phone_stream();
+            }
+            self.deactivate_phone_camera_source();
+            if !self.camera_active {
+                self.start_camera();
+                return;
+            }
+        }
+        if self.camera_active {
+            self.start_camera();
+        }
+    }
+
+    pub fn refresh_camera_devices(&mut self) {
+        self.cached_camera_devices = list_cameras();
+    }
+
+    #[cfg(feature = "mod_camera_celular")]
+    pub fn activate_phone_camera_source(&mut self) {
+        self.stop_camera();
+        let use_vid = self.phone_cam_mod.as_ref().is_some_and(|p| p.want_camera);
+        let use_mic = self.phone_cam_mod.as_ref().is_some_and(|p| p.want_mic);
+        self.phone_cam_video_active.store(use_vid, Ordering::Release);
+        self.phone_cam_mic_active.store(use_mic, Ordering::Release);
+        if use_vid {
+            let peer_ids: Vec<String> = self.peers.iter().map(|p| p.id.clone()).collect();
+            let _ = self.webrtc_tx.send(WebRtcCommand::StartChannel {
+                channel: "camera".to_string(),
+                peers: peer_ids,
+                with_audio: false,
+            });
+            let _ = self.webrtc_tx.send(WebRtcCommand::UpdateLocalStreamMeta {
+                channel: "camera".to_string(),
+                width: 640,
+                height: 360,
+                target_fps: 30,
+                target_bitrate_kbps: 900,
+                encoder_name: "PhoneCam WebRTC".to_string(),
+                hardware: false,
+            });
+            self.camera_active = true;
+        }
+        self.announce_sharing();
+    }
+
+    #[cfg(feature = "mod_camera_celular")]
+    pub fn deactivate_phone_camera_source(&mut self) {
+        let was_vid = self.phone_cam_video_active.swap(false, Ordering::AcqRel);
+        self.phone_cam_mic_active.store(false, Ordering::Release);
+        if was_vid && self.camera_stop_flag.is_none() && self.camera_active {
+            self.camera_active = false;
+            let _ = self.webrtc_tx.send(WebRtcCommand::StopChannel {
+                channel: "camera".to_string(),
+            });
+            if let Ok(mut g) = self.local_preview_mailbox.lock() {
+                g.remove("camera");
+            }
+            self.texture_pool.remove("self:camera");
+            self.announce_sharing();
+        }
+    }
+
     fn start_camera(&mut self) {
+        #[cfg(feature = "mod_camera_celular")]
+        if self.phone_cam_video_active.load(Ordering::Relaxed) {
+            if let Some(ref mut pc) = self.phone_cam_mod {
+                pc.stop_phone_stream();
+            }
+            self.deactivate_phone_camera_source();
+        }
         self.stop_camera();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
@@ -2246,6 +2433,20 @@ impl GoLiveLiteApp {
         let ctx = self.egui_ctx.clone();
         let kf_flag = channel_keyframe_flag(&self.keyframe_signals, "camera");
         let peer_ids: Vec<String> = self.peers.iter().map(|p| p.id.clone()).collect();
+        let cam_index = self.config.selected_camera_index;
+        #[cfg(feature = "mod_efeitos_camera")]
+        let fx_shared = if self.has_modification(MOD_EFEITOS_CAMERA) {
+            Some(Arc::clone(
+                &self
+                    .camera_effects_mod
+                    .get_or_insert_with(|| {
+                        Box::new(crate::ui::camera_effects_panel::CameraEffectsModState::new())
+                    })
+                    .shared,
+            ))
+        } else {
+            None
+        };
 
         let _ = self.webrtc_tx.send(WebRtcCommand::StartChannel {
             channel: "camera".to_string(),
@@ -2265,15 +2466,32 @@ impl GoLiveLiteApp {
         let handle = std::thread::Builder::new()
             .name("golive-camera".to_string())
             .spawn(move || {
-            let mut cam = CameraCapturer::new();
+            let mut cam = CameraCapturer::new_with_index(cam_index);
             let mut encoder = H264VideoEncoder::new(false);
             let interval = Duration::from_millis(66); // ~15fps leve para camera
             let mut frame_idx: u64 = 0;
             let capture_start = Instant::now();
+            let mut processed_rgba: Vec<u8> = Vec::new();
             while !stop_clone.load(Ordering::Relaxed) {
                 let start = Instant::now();
                 let (w, h) = (640u32, 360u32);
-                let rgba = cam.capture_frame(w, h);
+                let raw_rgba = cam.capture_frame(w, h);
+                #[cfg(feature = "mod_efeitos_camera")]
+                let rgba: &[u8] = if let Some(ref fx_arc) = fx_shared {
+                    processed_rgba.resize(raw_rgba.len(), 255);
+                    processed_rgba.copy_from_slice(raw_rgba);
+                    if let Ok(mut fx) = fx_arc.lock() {
+                        fx.process_rgba_in_place(&mut processed_rgba, w as usize, h as usize);
+                    }
+                    &processed_rgba
+                } else {
+                    raw_rgba
+                };
+                #[cfg(not(feature = "mod_efeitos_camera"))]
+                let rgba: &[u8] = {
+                    let _ = &mut processed_rgba;
+                    raw_rgba
+                };
                 let frame_pts = capture_start.elapsed();
                 if !stop_clone.load(Ordering::Acquire) {
                     if let Ok(mut guard) = preview_mb.lock() {
@@ -2355,13 +2573,249 @@ impl GoLiveLiteApp {
         }
     }
 
-    fn announce_sharing(&self) {
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn start_local_media_files(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        mode: &str,
+        control_mode: &str,
+    ) -> Result<String, String> {
+        if !self.has_modification(MOD_MIDIA_SALA) {
+            return Err("Modificacao Midia da Sala desativada.".to_string());
+        }
+        let peer_ids: Vec<String> = self.peers.iter().map(|p| p.id.clone()).collect();
+        let mgr = self
+            .local_media
+            .get_or_insert_with(|| Box::new(crate::media::local_media_player::LocalMediaManager::new()));
+        let kf = channel_keyframe_flag(&self.keyframe_signals, "file1");
+        let slot = mgr.start_files(
+            paths,
+            mode,
+            control_mode,
+            peer_ids,
+            &self.webrtc_tx,
+            self.video_bus.clone(),
+            self.audio_bus.clone(),
+            self.mixer.clone(),
+            self.local_preview_mailbox.clone(),
+            Some(kf),
+            self.egui_ctx.clone(),
+        )?;
+        self.announce_sharing();
+        Ok(slot)
+    }
+
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn control_local_media(
+        &mut self,
+        channel: &str,
+        cmd: crate::media::local_media_player::LocalFileCommand,
+    ) {
+        if let Some(ref mgr) = self.local_media {
+            mgr.send_command(channel, cmd);
+        }
+    }
+
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn stop_local_media_slot(&mut self, channel: &str) {
+        if let Some(ref mut mgr) = self.local_media {
+            mgr.stop_slot(
+                channel,
+                &self.webrtc_tx,
+                &self.mixer,
+                &self.local_preview_mailbox,
+            );
+            self.texture_pool.remove(&format!("self:{}", channel));
+            if mgr.is_empty() {
+                self.local_media = None;
+            }
+            self.announce_sharing();
+        }
+    }
+
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn open_in_app_embed_player(
+        &mut self,
+        req: crate::ui::embed_player::PendingEmbedWatch,
+    ) {
+        self.close_in_app_embed_player();
+        self.embed_player_error = None;
+        match crate::ui::embed_player::InAppEmbedPlayer::open(&req, self.server_clock_offset_ms) {
+            Ok(player) => {
+                player.set_repaint_ctx(&self.egui_ctx);
+                self.embed_player = Some(player);
+            }
+            Err(e) => {
+                self.embed_player_error = Some(e);
+            }
+        }
+    }
+
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn close_in_app_embed_player(&mut self) {
+        if let Some(mut ep) = self.embed_player.take() {
+            ep.close();
+        }
+    }
+
+    pub fn has_overlay_popup_open(&self) -> bool {
+        let mut any = self.show_user_settings_modal
+            || self.show_app_system_modal
+            || self.show_room_more_menu
+            || self.show_mic_popover
+            || self.show_speaker_popover
+            || self.show_camera_popover
+            || self.show_share_settings_modal
+            || self.show_stream_quality_modal
+            || self.show_stop_screens_popover
+            || self.show_alerts_popover
+            || self.participant_menu_peer_id.is_some();
+        #[cfg(feature = "mod_midia_sala")]
+        {
+            any |= self.pending_embed_watch.is_some()
+                || self.room_media_add.is_some()
+                || self.room_media_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_permissoes_chamada")]
+        {
+            any |= self
+                .manage_room_mod
+                .as_ref()
+                .is_some_and(|m| m.show_manage_room_modal);
+        }
+        #[cfg(feature = "mod_ferramentas")]
+        {
+            any |= self.room_tools.as_ref().is_some_and(|m| m.panel_open);
+        }
+        #[cfg(feature = "mod_perfil")]
+        {
+            any |= self.profile_mod.as_ref().is_some_and(|m| m.open_profile_target.is_some());
+        }
+        #[cfg(feature = "mod_loja")]
+        {
+            any |= self.store_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_paginas_golive")]
+        {
+            any |= self.pages_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_gravacao")]
+        {
+            any |= self.recording_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_controle_remoto")]
+        {
+            any |= self.remote_ctrl_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_modo_streamer")]
+        {
+            any |= self.streamer_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_atalhos")]
+        {
+            any |= self
+                .shortcuts_mod
+                .as_ref()
+                .is_some_and(|m| m.open || m.quick_bind_action.is_some());
+        }
+        #[cfg(feature = "mod_camera_celular")]
+        {
+            any |= self.phone_cam_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_efeitos_camera")]
+        {
+            any |= self.camera_effects_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_chat_avancado")]
+        {
+            any |= self.chat_adv.as_ref().is_some_and(|c| {
+                c.emoji_picker_open
+                    || c.gif_picker_open
+                    || c.vo_viewer.is_some()
+                    || c.lightbox_url.is_some()
+                    || c.photo_modal_open
+            });
+        }
+        #[cfg(feature = "mod_mensagens")]
+        {
+            any |= self.dm_mod.as_ref().is_some_and(|m| m.open);
+        }
+        #[cfg(feature = "mod_grupos")]
+        {
+            any |= self
+                .groups_mod
+                .as_ref()
+                .is_some_and(|m| m.overlay_open || m.show_create_group);
+        }
+        any |= self.pro_page.is_some() || self.gift.is_some() || self.show_discord_rpc_modal;
+        any
+    }
+
+    #[cfg(feature = "mod_midia_sala")]
+    pub fn send_remote_file_control(
+        &self,
+        to_peer: &str,
+        channel: &str,
+        action: &str,
+        seconds: Option<f64>,
+        index: Option<usize>,
+    ) {
+        let _ = self.sig_tx.send(SignalingCommand::SendSignal {
+            to: to_peer.to_string(),
+            data: crate::net::protocol::SignalData {
+                channel: Some(channel.to_string()),
+                kind: Some("file-control".to_string()),
+                action: Some(action.to_string()),
+                seconds,
+                index,
+                ..Default::default()
+            },
+        });
+    }
+
+    pub(crate) fn announce_sharing(&self) {
         let screen_count = self.active_screen_slots.len();
+        #[cfg(feature = "mod_midia_sala")]
+        let files: Vec<serde_json::Value> = if self.has_modification(MOD_MIDIA_SALA) {
+            self.local_media
+                .as_ref()
+                .map(|m| {
+                    m.shared_files()
+                        .into_iter()
+                        .filter_map(|f| serde_json::to_value(f).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "mod_midia_sala"))]
+        let files = Vec::new();
+
+        #[cfg(feature = "mod_efeitos_camera")]
+        let camera_effects = self.has_modification(MOD_EFEITOS_CAMERA)
+            && self.camera_active
+            && self
+                .camera_effects_mod
+                .as_ref()
+                .is_some_and(|m| m.shared.lock().ok().is_some_and(|fx| fx.is_effect_active()));
+        #[cfg(not(feature = "mod_efeitos_camera"))]
+        let camera_effects = false;
+
+        #[cfg(feature = "mod_camera_celular")]
+        let phone_camera = self.has_modification(MOD_CAMERA_CELULAR)
+            && self.phone_cam_video_active.load(Ordering::Relaxed);
+        #[cfg(not(feature = "mod_camera_celular"))]
+        let phone_camera = false;
+
         let _ = self.sig_tx.send(SignalingCommand::SetSharing {
             screen: screen_count > 0,
             camera: self.camera_active,
             screens: screen_count,
             cameras: if self.camera_active { 1 } else { 0 },
+            files,
+            camera_effects,
+            phone_camera,
         });
     }
 
@@ -2435,6 +2889,10 @@ impl GoLiveLiteApp {
                     && peer.files.is_empty());
             if announces_screen {
                 waiting.push(("screen".to_string(), peer.id.clone()));
+                let extra = peer.screens.unwrap_or(0);
+                for &slot in SCREEN_CHANNELS.iter().enumerate().skip(1).take_while(|(i, _)| *i < extra).map(|(_, s)| s) {
+                    waiting.push((slot.to_string(), peer.id.clone()));
+                }
             }
             if peer.camera == Some(true) {
                 waiting.push(("camera".to_string(), peer.id.clone()));
@@ -2506,7 +2964,7 @@ impl GoLiveLiteApp {
             self.stopped_remote_tiles.remove(&(ch.clone(), pid.clone()));
             self.resuming_remote_tiles.remove(&(ch.clone(), pid.clone()));
             self.remote_resolutions.remove(&(ch.clone(), pid.clone()));
-            self.policy_map.set(&ch, &pid, VIEW_POLICY_HIDDEN);
+            self.policy_map.remove(&ch, &pid);
             self.remote_video_mailbox.remove(&ch, &pid);
             let tile_id = format!("{}:{}", ch, pid);
             self.texture_pool.remove(&format!("remote:{}:{}", ch, pid));
@@ -2694,9 +3152,160 @@ impl GoLiveLiteApp {
             MOD_MIDIA_SALA => cfg!(feature = "mod_midia_sala"),
             MOD_CONTROLE_REMOTO => cfg!(feature = "mod_controle_remoto"),
             MOD_CHAT_AVANCADO => cfg!(feature = "mod_chat_avancado"),
+            MOD_EFEITOS_CAMERA => cfg!(feature = "mod_efeitos_camera"),
+            MOD_CAMERA_CELULAR => cfg!(feature = "mod_camera_celular"),
+            MOD_DISCORD_RPC => cfg!(feature = "mod_discord_rpc"),
+            MOD_MODO_STREAMER => cfg!(feature = "mod_modo_streamer"),
+            MOD_ATALHOS => cfg!(feature = "mod_atalhos"),
+            MOD_EFEITOS_SONOROS => cfg!(feature = "mod_efeitos_sonoros"),
+            MOD_TELAS_COMPLETAS => cfg!(feature = "mod_telas_completas"),
             _ => false,
         };
         compiled && self.config.has_modification(mod_id)
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn open_dm_inbox_route(&mut self, ctx: &egui::Context) {
+        let tok = self.config.account_token.clone();
+        #[cfg(feature = "mod_grupos")]
+        if let Some(ref mut gm) = self.groups_mod {
+            gm.show_dms = false;
+        }
+        let dm = self
+            .dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+        dm.open_inbox(tok, ctx);
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn open_dm_thread_route(&mut self, user_id: &str, name: &str, ctx: &egui::Context) {
+        let tok = self.config.account_token.clone();
+        #[cfg(feature = "mod_grupos")]
+        if let Some(ref mut gm) = self.groups_mod {
+            gm.show_dms = false;
+        }
+        let dm = self
+            .dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+        dm.open_dm_with(user_id, name, tok, ctx);
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn expand_dm_to_groups_fullscreen(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "mod_grupos")]
+        if self.has_modification(MOD_GRUPOS) {
+            let tok = self.config.account_token.clone();
+            if let Some(ref mut dm) = self.dm_mod {
+                dm.open = false;
+                dm.fullscreen_open = false;
+                dm.sync_on_login(tok.clone().unwrap_or_default(), ctx);
+            }
+            let gm = self
+                .groups_mod
+                .get_or_insert_with(|| Box::new(crate::ui::groups_view::GroupsModState::new()));
+            gm.ensure_loaded(tok, ctx);
+            gm.open_messages();
+            return;
+        }
+        if let Some(ref mut dm) = self.dm_mod {
+            dm.open = true;
+            dm.fullscreen_open = true;
+        }
+        let _ = ctx;
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn collapse_dm_to_compact_modal(&mut self) {
+        #[cfg(feature = "mod_grupos")]
+        if let Some(ref mut gm) = self.groups_mod {
+            gm.overlay_open = false;
+            gm.show_dms = false;
+        }
+        if let Some(ref mut dm) = self.dm_mod {
+            dm.fullscreen_open = false;
+            dm.open = true;
+        }
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn reopen_ongoing_dm_call(&mut self, ctx: &egui::Context) {
+        let tok = self.config.account_token.clone();
+        self.room_docked = true;
+        #[cfg(feature = "mod_grupos")]
+        let has_groups = self.has_modification(MOD_GRUPOS);
+        let target = self
+            .dm_mod
+            .as_ref()
+            .and_then(|d| d.ongoing_dm_call.clone());
+        let dm = self
+            .dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+        if let Some((_, pid, pname)) = target {
+            if !pid.is_empty() {
+                dm.select_for_call(&pid, &pname, tok.clone(), ctx);
+            }
+        }
+        #[cfg(feature = "mod_grupos")]
+        if has_groups {
+            dm.open = false;
+            dm.fullscreen_open = false;
+            let gm = self
+                .groups_mod
+                .get_or_insert_with(|| Box::new(crate::ui::groups_view::GroupsModState::new()));
+            gm.ensure_loaded(tok, ctx);
+            gm.open_messages();
+            return;
+        }
+        dm.open = true;
+        dm.fullscreen_open = true;
+    }
+
+    #[cfg(feature = "mod_mensagens")]
+    pub fn join_dm_call_in_groups(
+        &mut self,
+        room: &str,
+        peer_id: Option<&str>,
+        peer_name: Option<&str>,
+        ctx: &egui::Context,
+    ) {
+        let handle = room_handle_from_input(room);
+        if handle.is_empty() {
+            return;
+        }
+        if self.current_room.as_deref() != Some(handle.as_str()) {
+            self.join_room_by_handle(&handle);
+        }
+        // Ligação 1:1 na DM nunca abre a tela normal de Sala: permanece encaixada
+        // e é exibida diretamente no layout de 2 colunas da tela de Mensagens.
+        self.room_docked = true;
+        if let Some(pname) = peer_name.filter(|s| !s.is_empty()) {
+            self.call_dock_label = Some(pname.to_string());
+        }
+        #[cfg(feature = "mod_grupos")]
+        let has_groups = self.has_modification(MOD_GRUPOS);
+        let tok = self.config.account_token.clone();
+        let pid_str = peer_id.unwrap_or_default().to_string();
+        let pname_str = peer_name.unwrap_or_default().to_string();
+        let dm = self
+            .dm_mod
+            .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()));
+        dm.ongoing_dm_call = Some((handle, pid_str.clone(), pname_str.clone()));
+        if !pid_str.is_empty() {
+            dm.select_for_call(&pid_str, &pname_str, tok.clone(), ctx);
+        }
+        #[cfg(feature = "mod_grupos")]
+        if has_groups {
+            dm.open = false;
+            dm.fullscreen_open = false;
+            let gm = self
+                .groups_mod
+                .get_or_insert_with(|| Box::new(crate::ui::groups_view::GroupsModState::new()));
+            gm.ensure_loaded(tok, ctx);
+            gm.open_messages();
+            return;
+        }
+        dm.open = true;
+        dm.fullscreen_open = true;
     }
 
     pub fn join_room_by_handle(&mut self, raw: &str) {
@@ -3377,6 +3986,44 @@ impl GoLiveLiteApp {
         self.room_link_copied_until_ms = now_epoch_ms() + 2000;
     }
 
+    pub fn is_streamer_mode_active(&self) -> bool {
+        self.has_modification(MOD_MODO_STREAMER)
+            && self.is_room_manager()
+            && self.logged_account.is_some()
+            && self.config.streamer_mode
+    }
+
+    pub fn play_sound_cue(&mut self, cue_name: &str) {
+        #[cfg(feature = "mod_efeitos_sonoros")]
+        {
+            if !self.has_modification(MOD_EFEITOS_SONOROS) || !self.config.sound_effects_enabled {
+                return;
+            }
+            use crate::media::sound_effects::{SoundCue, SoundEffectsState};
+            let cue = match cue_name {
+                "join" => SoundCue::Join,
+                "leave" => SoundCue::Leave,
+                "share_start" => SoundCue::ShareStart,
+                "share_stop" => SoundCue::ShareStop,
+                "mention" => SoundCue::Mention,
+                "mic_on" => SoundCue::MicOn,
+                "mic_off" => SoundCue::MicOff,
+                "deafen" => SoundCue::Deafen,
+                "undeafen" => SoundCue::Undeafen,
+                "connect" => SoundCue::Connect,
+                "hangup" => SoundCue::HangUp,
+                "gift" => SoundCue::FriendOrGift,
+                "dm" => SoundCue::DirectMessage,
+                "purchase" => SoundCue::Purchase,
+                _ => return,
+            };
+            let sfx = self.sound_fx.get_or_insert_with(|| Box::new(SoundEffectsState::new()));
+            sfx.play(cue, true, &self.mixer);
+        }
+        #[cfg(not(feature = "mod_efeitos_sonoros"))]
+        let _ = cue_name;
+    }
+
     pub fn copy_obs_source_url(&mut self, tile: &MediaTileEntry, ctx: &egui::Context) {
         let room = self.current_room.as_deref().unwrap_or("").trim();
         let export_id = if tile.is_self {
@@ -3388,6 +4035,32 @@ impl GoLiveLiteApp {
         } else {
             tile.tile_id.clone()
         };
+        #[cfg(feature = "mod_modo_streamer")]
+        let url = if self.has_modification(MOD_MODO_STREAMER) && !room.is_empty() {
+            let author_id = self
+                .logged_account
+                .as_ref()
+                .map(|a| a.id.as_str())
+                .or(self.self_user_id.as_deref())
+                .unwrap_or("lite");
+            let author_name = self.effective_name();
+            let u = crate::net::obs_token::build_authenticated_obs_url(
+                room,
+                &export_id,
+                author_id,
+                author_name,
+            );
+            let st = self.streamer_mod.get_or_insert_with(|| {
+                Box::new(crate::ui::streamer_mode_modal::StreamerModeModState::new())
+            });
+            st.open_obs(tile.title.clone(), u.clone());
+            u
+        } else if room.is_empty() {
+            "https://golive.nemtudo.me".to_string()
+        } else {
+            format!("https://golive.nemtudo.me/stream/{}/{}", room, export_id)
+        };
+        #[cfg(not(feature = "mod_modo_streamer"))]
         let url = if room.is_empty() {
             "https://golive.nemtudo.me".to_string()
         } else {
@@ -3676,6 +4349,7 @@ impl GoLiveLiteApp {
             }
         }
 
+        let active_policy_keys = self.policy_map.keys();
         let mut seen_remote: Vec<(String, String, bool)> = Vec::new();
         for peer in &self.peers {
             if peer.is_obs() || peer.is_silent_moderator() {
@@ -3684,8 +4358,12 @@ impl GoLiveLiteApp {
             let pid = &peer.id;
             seen_remote.push(("screen".to_string(), pid.clone(), false));
             seen_remote.push(("camera".to_string(), pid.clone(), false));
-            for &slot in SCREEN_CHANNELS.iter().skip(1) {
-                if self.remote_resolutions.contains_key(&(slot.to_string(), pid.clone())) {
+            let announced_screens = peer.screens.unwrap_or(0);
+            for (idx, &slot) in SCREEN_CHANNELS.iter().enumerate().skip(1) {
+                if idx < announced_screens
+                    || self.remote_resolutions.contains_key(&(slot.to_string(), pid.clone()))
+                    || active_policy_keys.iter().any(|(c, p)| c == slot && p == pid)
+                {
                     seen_remote.push((slot.to_string(), pid.clone(), false));
                 }
             }
@@ -3807,6 +4485,37 @@ impl GoLiveLiteApp {
             });
         }
 
+        // 2b. Arquivos locais transmitidos por voce (`file1..file3` em modo video)
+        #[cfg(feature = "mod_midia_sala")]
+        if self.has_modification(MOD_MIDIA_SALA) {
+            if let Some(ref mgr) = self.local_media {
+                for f in mgr.snapshots() {
+                    if f.mode == "music" {
+                        continue;
+                    }
+                    tiles.push(MediaTileEntry {
+                        tile_id: format!("self:{}", f.channel),
+                        texture_key: format!("self:{}", f.channel),
+                        title: f.name.clone(),
+                        badge: format!("Arquivo local ({})", if f.playing { "Tocando" } else { "Pausado" }),
+                        is_self: true,
+                        is_stopped_by_us: false,
+                        is_resuming: false,
+                        is_ad_paused: false,
+                        placeholder_note: None,
+                        channel: Some(f.channel.clone()),
+                        peer_id: None,
+                        volume_key: None,
+                        resolution_label: None,
+                        tool_id: None,
+                        tool_kind: None,
+                    });
+                }
+            }
+        }
+
+        let active_policy_keys = self.policy_map.keys();
+
         // 3. Todas as midias remotas possiveis de outros participantes (telas, cameras, arquivos locais)
         for peer in &self.peers {
             if peer.is_obs() || peer.is_silent_moderator() {
@@ -3845,11 +4554,19 @@ impl GoLiveLiteApp {
                 });
             }
 
-            // Telas extras (screen2..screen10) se recebendo frames ou pausadas
+            // Telas extras (screen2..screen10) anunciadas em `screens` ou recebendo frames / tracks ativos
+            let announced_screens = peer.screens.unwrap_or(0);
             for (idx, &slot) in SCREEN_CHANNELS.iter().enumerate().skip(1) {
                 let key = (slot.to_string(), peer.id.clone());
                 let res = self.remote_resolutions.get(&key);
-                if res.is_some() || self.stopped_remote_tiles.contains(&key) {
+                let has_track_policy = active_policy_keys
+                    .iter()
+                    .any(|(c, p)| c == slot && p == &peer.id);
+                if idx < announced_screens
+                    || res.is_some()
+                    || self.stopped_remote_tiles.contains(&key)
+                    || has_track_policy
+                {
                     tiles.push(MediaTileEntry {
                         tile_id: format!("{}:{}", slot, peer.id),
                         texture_key: format!("remote:{}:{}", slot, peer.id),
@@ -3859,7 +4576,11 @@ impl GoLiveLiteApp {
                         is_stopped_by_us: self.stopped_remote_tiles.contains(&key),
                         is_resuming: self.resuming_remote_tiles.contains(&key),
                         is_ad_paused: peer.ad_paused,
-                        placeholder_note: None,
+                        placeholder_note: if res.is_none() {
+                            Some("Aguardando stream de video WebRTC do transmissor...".to_string())
+                        } else {
+                            None
+                        },
                         channel: Some(slot.to_string()),
                         peer_id: Some(peer.id.clone()),
                         volume_key: Some(format!("{}:{}", slot, user_vol_id)),
@@ -3930,9 +4651,21 @@ impl GoLiveLiteApp {
             }
         }
 
-        // 4. Fontes de video sincronizadas da sala (YouTube / Twitch / Kick) - visualizacao leve
+        // 4. Fontes de video sincronizadas da sala (YouTube / Twitch / Kick) - tile com controles e opt-in
         for vs in &self.video_sources {
             let status_txt = if vs.playing { "Reproduzindo" } else { "Pausado" };
+            #[cfg(feature = "mod_midia_sala")]
+            let live_pos = crate::net::room_media::extrapolate_position_seconds(
+                vs.position_seconds,
+                vs.playing,
+                vs.playback_rate,
+                vs.updated_at,
+                self.server_clock_offset_ms,
+            );
+            #[cfg(not(feature = "mod_midia_sala"))]
+            let live_pos = vs.position_seconds;
+            let mins = (live_pos.max(0.0).floor() as u64) / 60;
+            let secs = (live_pos.max(0.0).floor() as u64) % 60;
             tiles.push(MediaTileEntry {
                 tile_id: format!("video-source:{}", vs.id),
                 texture_key: format!("vs:{}", vs.id),
@@ -3943,8 +4676,11 @@ impl GoLiveLiteApp {
                 is_resuming: false,
                 is_ad_paused: false,
                 placeholder_note: Some(format!(
-                    "Video {} ({}) • Posicao: {:.0}s\n(Reproducao pesada de embed web desativada no Modo Lite)",
-                    vs.kind, status_txt, vs.position_seconds
+                    "{} • {} ({}:{:02}) — Clique em \"Assistir\" para abrir aqui no Go Live Lite",
+                    vs.kind.to_uppercase(),
+                    status_txt,
+                    mins,
+                    secs
                 )),
                 channel: None,
                 peer_id: None,
@@ -4495,12 +5231,45 @@ impl GoLiveLiteApp {
             .unwrap_or_default();
         let mut any_video_updated = false;
         for tick in latest_local {
+            #[cfg(feature = "mod_midia_sala")]
+            let local_file_active = self
+                .local_media
+                .as_ref()
+                .is_some_and(|m| m.find_slot(&tick.slot).is_some());
+            #[cfg(not(feature = "mod_midia_sala"))]
+            let local_file_active = false;
             let still_active = (tick.slot == "camera" && self.camera_active)
+                || local_file_active
                 || self
                     .active_screen_slots
                     .iter()
                     .any(|w| w.slot == tick.slot);
             if still_active {
+                #[cfg(feature = "mod_chat_avancado")]
+                if tick.slot == "camera" {
+                    if let Some(ref mut ca) = self.chat_adv {
+                        if ca.photo_modal_open {
+                            if let Ok(mut g) = ca.photo_latest_rgba.lock() {
+                                *g = Some((
+                                    tick.width as u32,
+                                    tick.height as u32,
+                                    tick.rgba.clone(),
+                                ));
+                            }
+                        }
+                        if self.pending_chat_photo {
+                            self.pending_chat_photo = false;
+                            ca.attach_captured_photo_rgba(
+                                tick.width as u32,
+                                tick.height as u32,
+                                &tick.rgba,
+                                ctx,
+                            );
+                        }
+                    } else {
+                        self.pending_chat_photo = false;
+                    }
+                }
                 let key = format!("self:{}", tick.slot);
                 #[cfg(feature = "mod_gravacao")]
                 if let Some(ref rec) = self.recording_mod {
@@ -4678,10 +5447,14 @@ impl GoLiveLiteApp {
                     self.room_theme_id = room_theme;
                     self.room_location = room_location;
                     if capture_protected {
-                        let blocked_room = self.current_room.clone().unwrap_or_default();
-                        self.leave_room();
-                        self.protected_room_blocked = Some(blocked_room);
-                        continue;
+                        self.pip_tile_id = None;
+                        crate::win_tray::set_window_capture_protection(true);
+                        #[cfg(feature = "mod_gravacao")]
+                        if let Some(ref mut rec) = self.recording_mod {
+                            if let Some(msg) = rec.stop() {
+                                self.send_ws_json(msg);
+                            }
+                        }
                     }
                     self.peers = peers;
                     self.chat_messages = messages;
@@ -4712,6 +5485,14 @@ impl GoLiveLiteApp {
                         self.mic.state.enabled.load(Ordering::Relaxed),
                     ));
                     self.announce_sharing();
+                    #[cfg(feature = "mod_controle_remoto")]
+                    if self.has_modification(MOD_CONTROLE_REMOTO) {
+                        let accept = self
+                            .remote_ctrl_mod
+                            .as_ref()
+                            .map_or(true, |rc| rc.accepting_requests);
+                        self.send_ws_json(crate::net::remote_ctrl::ws_remote_open(accept));
+                    }
                 }
                 SignalingEvent::JoinError { message, .. } => {
                     self.home_error = Some(message);
@@ -4739,6 +5520,7 @@ impl GoLiveLiteApp {
                         *existing = peer;
                     } else {
                         self.peers.push(peer);
+                        self.play_sound_cue("join");
                     }
                     let peer_ids: Vec<String> = self.peers.iter().map(|p| p.id.clone()).collect();
                     let _ = self
@@ -4747,6 +5529,7 @@ impl GoLiveLiteApp {
                 }
                 SignalingEvent::PeerLeft(id) => {
                     self.peers.retain(|p| p.id != id);
+                    self.play_sound_cue("leave");
                     self.typing_peer_ids.remove(&id);
                     self.mixer.remove_source(&id);
                     self.texture_pool.remove_peer_textures(&id);
@@ -4819,6 +5602,7 @@ impl GoLiveLiteApp {
                     id,
                     sharing,
                     screen,
+                    screens,
                     camera,
                     files,
                     ad_paused,
@@ -4826,6 +5610,7 @@ impl GoLiveLiteApp {
                     if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
                         p.sharing = sharing;
                         p.screen = screen;
+                        p.screens = screens;
                         p.camera = camera;
                         p.files = files;
                         p.ad_paused = ad_paused;
@@ -4879,13 +5664,22 @@ impl GoLiveLiteApp {
                     playing,
                     position_seconds,
                     playback_rate,
+                    playlist_index,
                     updated_at,
                 } => {
                     if let Some(vs) = self.video_sources.iter_mut().find(|v| v.id == id) {
                         vs.playing = playing;
                         vs.position_seconds = position_seconds;
                         vs.playback_rate = playback_rate;
+                        if let Some(pi) = playlist_index {
+                            vs.playlist_index = Some(pi);
+                        }
                         vs.updated_at = updated_at;
+                    }
+                }
+                SignalingEvent::VideoSourceControlMode { id, control_mode } => {
+                    if let Some(vs) = self.video_sources.iter_mut().find(|v| v.id == id) {
+                        vs.control_mode = control_mode;
                     }
                 }
                 SignalingEvent::MusicChanged(m) => {
@@ -4935,10 +5729,14 @@ impl GoLiveLiteApp {
                     self.room_theme_id = room_theme;
                     self.room_location = room_location;
                     if capture_protected {
-                        let blocked_room = self.current_room.clone().unwrap_or_default();
-                        self.leave_room();
-                        self.protected_room_blocked = Some(blocked_room);
-                        continue;
+                        self.pip_tile_id = None;
+                        crate::win_tray::set_window_capture_protection(true);
+                        #[cfg(feature = "mod_gravacao")]
+                        if let Some(ref mut rec) = self.recording_mod {
+                            if let Some(msg) = rec.stop() {
+                                self.send_ws_json(msg);
+                            }
+                        }
                     }
                 }
                 #[cfg(feature = "mod_permissoes_chamada")]
@@ -4983,12 +5781,12 @@ impl GoLiveLiteApp {
                 SignalingEvent::DmOrCallEvent(val) => {
                     if self.has_modification(MOD_MENSAGENS) {
                         let tok = self.config.account_token.clone();
-                        let join_room = self
+                        let join_info = self
                             .dm_mod
                             .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
                             .handle_ws_event(val, tok, ctx);
-                        if let Some(rn) = join_room {
-                            self.join_room_by_handle(&rn);
+                        if let Some((rn, pid, pname)) = join_info {
+                            self.join_dm_call_in_groups(&rn, pid.as_deref(), pname.as_deref(), ctx);
                         }
                     }
                 }
@@ -5003,10 +5801,29 @@ impl GoLiveLiteApp {
                 }
                 #[cfg(feature = "mod_temas")]
                 SignalingEvent::ThemeLiked(_) => {}
-                #[cfg(feature = "mod_loja")]
-                SignalingEvent::StoreGiftEvent(_) => {
-                    if self.has_modification(MOD_LOJA) {
+                SignalingEvent::StoreGiftEvent(val) => {
+                    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let plan_title = val
+                        .get("planTitle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Go Live Pro");
+                    if ev_type == "premium-gift" {
+                        self.gift_toast = Some(crate::ui::gift_view::GiftToast {
+                            message: format!("Você recebeu {plan_title} de presente!"),
+                            is_received: true,
+                            created_at: Instant::now(),
+                        });
                         self.refresh_account_and_ws();
+                    } else if ev_type == "premium-gift-redeemed" {
+                        let by = val
+                            .get("byName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Alguém");
+                        self.gift_toast = Some(crate::ui::gift_view::GiftToast {
+                            message: format!("{by} resgatou seu presente ({plan_title})."),
+                            is_received: false,
+                            created_at: Instant::now(),
+                        });
                     }
                 }
                 #[cfg(feature = "mod_gravacao")]
@@ -5027,15 +5844,27 @@ impl GoLiveLiteApp {
                 #[cfg(feature = "mod_controle_remoto")]
                 SignalingEvent::RemoteOrTranscriptEvent(val) => {
                     if self.has_modification(MOD_CONTROLE_REMOTO) {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("peer-remote-control") {
+                            if let Some(pid) = val.get("id").and_then(|v| v.as_str()) {
+                                let rc_flag = val.get("rc").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let rc_by = val
+                                    .get("rcBy")
+                                    .and_then(|v| if v.is_null() { None } else { Some(v.clone()) });
+                                if let Some(peer) = self.peers.iter_mut().find(|p| p.id == pid) {
+                                    peer.rc = Some(rc_flag);
+                                    peer.rc_by = rc_by;
+                                }
+                            }
+                        }
                         let allowed =
                             self.is_room_manager() || self.room_permissions.transcript;
                         let peers = self.peers.clone();
                         let ice = self.ice_servers_snapshot();
-                        self.remote_ctrl_mod
-                            .get_or_insert_with(|| {
-                                Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
-                            })
-                            .handle_ws_event(val, &peers, allowed, &ice, &self.sig_tx, &self.rt, ctx);
+                        let rc = self.remote_ctrl_mod.get_or_insert_with(|| {
+                            Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new())
+                        });
+                        rc.account_token_cache = self.config.account_token.clone();
+                        rc.handle_ws_event(val, &peers, allowed, &ice, &self.sig_tx, &self.rt, ctx);
                     }
                 }
                 SignalingEvent::RoomPermissionDenied(msg) => {
@@ -5138,7 +5967,55 @@ impl GoLiveLiteApp {
                     self.server_clock_offset_ms = offset_ms;
                 }
                 SignalingEvent::Signal { from, data } => {
-                    if data.channel.as_deref() == Some("remote-control") {
+                    if data.kind.as_deref() == Some("file-control") {
+                        #[cfg(feature = "mod_midia_sala")]
+                        if self.has_modification(MOD_MIDIA_SALA) {
+                            if let (Some(ch), Some(act), Some(mgr)) = (
+                                data.channel.as_deref(),
+                                data.action.as_deref(),
+                                self.local_media.as_ref(),
+                            ) {
+                                let asker_uid = self
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.id == from)
+                                    .and_then(|p| p.user_id.as_deref());
+                                let from_mgr = asker_uid.is_some_and(|uid| {
+                                    self.room_owner_id.as_deref() == Some(uid)
+                                        || self.room_admins.iter().any(|a| a.id == uid)
+                                });
+                                let slot_snap = mgr.find_slot(ch);
+                                let allowed = slot_snap.as_ref().is_some_and(|s| {
+                                    s.control_mode == "anyone" || (s.mode == "music" && from_mgr)
+                                }) || from_mgr;
+                                if allowed {
+                                    use crate::media::local_media_player::LocalFileCommand;
+                                    match act {
+                                        "toggle" | "toggle-play" => {
+                                            mgr.send_command(ch, LocalFileCommand::TogglePlay);
+                                        }
+                                        "next" => {
+                                            mgr.send_command(ch, LocalFileCommand::Next);
+                                        }
+                                        "previous" | "prev" => {
+                                            mgr.send_command(ch, LocalFileCommand::Previous);
+                                        }
+                                        "seek" => {
+                                            if let Some(s) = data.seconds {
+                                                mgr.send_command(ch, LocalFileCommand::Seek(s));
+                                            }
+                                        }
+                                        "playAt" => {
+                                            if let Some(idx) = data.index {
+                                                mgr.send_command(ch, LocalFileCommand::PlayAt(idx));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if data.channel.as_deref() == Some("remote-control") {
                         #[cfg(feature = "mod_controle_remoto")]
                         if self.has_modification(MOD_CONTROLE_REMOTO) {
                             if let Some(ref mut rc) = self.remote_ctrl_mod {
@@ -5171,6 +6048,11 @@ impl eframe::App for GoLiveLiteApp {
             let media_out = self.active_screen_slots.len() as u32 + u32::from(self.camera_active);
             crate::win_tray::MEDIA_IN.store(media_in, Ordering::Relaxed);
             crate::win_tray::MEDIA_OUT.store(media_out, Ordering::Relaxed);
+        }
+
+        #[cfg(feature = "mod_midia_sala")]
+        if self.local_media.as_ref().is_some_and(|m| m.take_dirty()) {
+            self.announce_sharing();
         }
 
         #[cfg(feature = "mod_amigos")]
@@ -5345,6 +6227,23 @@ impl eframe::App for GoLiveLiteApp {
 
         render_optional_update_banner(self, ctx);
         let pro_open = self.pro_page.as_ref().is_some_and(|p| p.open);
+        let in_ongoing_dm_call = {
+            #[cfg(feature = "mod_mensagens")]
+            {
+                self.current_room.is_some()
+                    && self
+                        .dm_mod
+                        .as_ref()
+                        .is_some_and(|d| d.ongoing_dm_call.is_some())
+            }
+            #[cfg(not(feature = "mod_mensagens"))]
+            {
+                false
+            }
+        };
+        if in_ongoing_dm_call && !self.room_docked {
+            self.room_docked = true;
+        }
         if pro_open {
             crate::ui::pro_view::render_pro_page(self, ctx);
         } else if self.current_room.is_some() && !self.room_docked {
@@ -5353,10 +6252,21 @@ impl eframe::App for GoLiveLiteApp {
             render_home_view(self, ctx);
         }
         #[cfg(feature = "mod_paginas_golive")]
-        if !pro_open && self.current_room.is_some() && self.room_docked && self.has_modification(MOD_PAGINAS_GOLIVE) {
+        if !pro_open
+            && self.current_room.is_some()
+            && self.room_docked
+            && (self.has_modification(MOD_PAGINAS_GOLIVE) || in_ongoing_dm_call)
+        {
             crate::ui::call_dock::render_call_dock(self, ctx);
-        } else if self.room_docked && !pro_open {
+        } else if self.room_docked && !pro_open && !in_ongoing_dm_call {
             self.room_docked = false;
+        }
+        #[cfg(not(feature = "mod_paginas_golive"))]
+        if self.room_docked && !pro_open && !in_ongoing_dm_call {
+            self.room_docked = false;
+        }
+        if !pro_open && self.room_docked && self.show_share_settings_modal {
+            crate::ui::quality_modal::render_share_picker_modal(self, ctx);
         }
         // Retorno do login social pelo protocolo `golive-lite://` (repassado pela bandeja).
         crate::ui::oauth_login::tick(self);
@@ -5366,6 +6276,7 @@ impl eframe::App for GoLiveLiteApp {
         if self.gift.is_some() {
             crate::ui::gift_view::render_gift_dialogs(self, ctx);
         }
+        crate::ui::gift_view::render_gift_notifier(self, ctx);
         #[cfg(feature = "mod_temas")]
         {
             crate::ui::themes_view::render_themes_modal(self, ctx);
@@ -5376,10 +6287,7 @@ impl eframe::App for GoLiveLiteApp {
         #[cfg(feature = "mod_paginas_golive")]
         crate::ui::pages_view::render_pages_modal(self, ctx);
         #[cfg(feature = "mod_mensagens")]
-        {
-            crate::ui::dm_view::render_dm_modal(self, ctx);
-            crate::ui::dm_view::render_call_overlay(self, ctx);
-        }
+        crate::ui::dm_view::render_dm_modal(self, ctx);
         #[cfg(feature = "mod_grupos")]
         crate::ui::groups_view::render_groups_overlay(self, ctx);
         #[cfg(feature = "mod_gravacao")]
@@ -5399,6 +6307,7 @@ impl eframe::App for GoLiveLiteApp {
                 ca.trigger_gif_search_if_due(ctx);
             }
             crate::ui::chat_adv_view::render_view_once_and_lightbox_modals(self, ctx);
+            crate::ui::chat_adv_view::render_chat_photo_capture_modal(self, ctx);
         }
         #[cfg(feature = "mod_chat_avancado")]
         let view_once_open = self
@@ -5411,8 +6320,261 @@ impl eframe::App for GoLiveLiteApp {
             (self.current_room.is_some() && self.room_capture_protected) || view_once_open,
         );
 
+        #[cfg(feature = "mod_atalhos")]
+        {
+            if self.has_modification(MOD_ATALHOS) && self.shortcuts_mod.is_none() {
+                self.shortcuts_mod = Some(Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new()));
+            }
+            let fired = crate::ui::shortcuts_modal::poll_hotkeys(self, ctx);
+            for act in fired {
+                use crate::ui::shortcuts_modal::ShortcutAction;
+                match act {
+                    ShortcutAction::ToggleMute => {
+                        self.toggle_mic();
+                        let on = !self.config.mics_muted && self.mic.state.enabled.load(Ordering::Relaxed);
+                        self.play_sound_cue(if on { "mic_on" } else { "mic_off" });
+                    }
+                    ShortcutAction::ToggleDeafen => {
+                        self.toggle_deafen();
+                        self.play_sound_cue(if self.mixer.deafened.load(Ordering::Relaxed) { "deafen" } else { "undeafen" });
+                    }
+                    ShortcutAction::ToggleScreenShare => {
+                        if self.active_screen_slots.is_empty() {
+                            if let Some(t) = self.picker_selected_target.clone().or_else(|| self.available_monitors.first().cloned().map(ShareTarget::Monitor)) {
+                                self.start_screen_share(t);
+                            }
+                        } else {
+                            self.stop_all_screen_shares();
+                        }
+                    }
+                    ShortcutAction::ToggleCamera => {
+                        self.toggle_camera();
+                    }
+                    #[cfg(feature = "mod_gravacao")]
+                    ShortcutAction::ClipTile => {
+                        let is_mgr = self.is_room_manager();
+                        let allowed = !self.room_capture_protected && (is_mgr || self.room_permissions.clips);
+                        let prot = self.room_capture_protected;
+                        if let Some(ref mut r) = self.recording_mod {
+                            r.save_instant_clip(allowed, prot);
+                        }
+                    }
+                    #[cfg(feature = "mod_gravacao")]
+                    ShortcutAction::ToggleRecordTile => {
+                        let is_mgr = self.is_room_manager();
+                        let allowed = !self.room_capture_protected && (is_mgr || self.room_permissions.recording);
+                        let prot = self.room_capture_protected;
+                        if let Some(ref mut r) = self.recording_mod {
+                            if r.is_recording() {
+                                if let Some(msg) = r.stop() {
+                                    self.send_ws_json(msg);
+                                }
+                            } else if let Some(msg) = r.start("Chamada (Atalho)".into(), None, "audio".into(), prot, allowed) {
+                                self.send_ws_json(msg);
+                            }
+                        }
+                    }
+                    #[cfg(feature = "mod_midia_sala")]
+                    ShortcutAction::ToggleMusicPlay => {
+                        if let Some(ref m) = self.room_music {
+                            let pos = crate::net::room_media::extrapolate_position_seconds(m.position_seconds, m.playing, m.playback_rate, m.updated_at, self.server_clock_offset_ms);
+                            self.send_ws_json(crate::net::room_media::ws_music_state(&m.id, !m.playing, pos, 1.0));
+                        }
+                    }
+                    #[cfg(feature = "mod_midia_sala")]
+                    ShortcutAction::NextMusic | ShortcutAction::PreviousMusic => {
+                        if let Some(ref m) = self.room_music {
+                            if m.queue.len() > 1 {
+                                let ids: Vec<&str> = if !m.order.is_empty() {
+                                    m.order.iter().map(String::as_str).collect()
+                                } else {
+                                    m.queue.iter().map(|t| t.id.as_str()).collect()
+                                };
+                                let cur = m.queue_index.min(ids.len() - 1);
+                                let next_i = if act == ShortcutAction::NextMusic {
+                                    (cur + 1) % ids.len()
+                                } else if cur == 0 {
+                                    ids.len() - 1
+                                } else {
+                                    cur - 1
+                                };
+                                self.send_ws_json(crate::net::room_media::ws_music_queue_play(&m.id, ids[next_i]));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            crate::ui::shortcuts_modal::render_shortcuts_modal(self, ctx);
+        }
+
+        #[cfg(feature = "mod_modo_streamer")]
+        crate::ui::streamer_mode_modal::render_streamer_mode_modal(self, ctx);
+
+        #[cfg(feature = "mod_efeitos_sonoros")]
+        {
+            if self.has_modification(MOD_EFEITOS_SONOROS) {
+                let peer_ids: Vec<String> = self
+                    .peers
+                    .iter()
+                    .filter(|p| !p.is_obs() && !p.is_silent_moderator())
+                    .map(|p| p.id.clone())
+                    .collect();
+                let sharing = !self.active_screen_slots.is_empty() && self.current_room.is_some();
+                let tracker = self.stream_summary.get_or_insert_with(|| {
+                    Box::new(crate::ui::stream_summary_modal::StreamSummaryTracker::new())
+                });
+                tracker.update(sharing, &peer_ids);
+                crate::ui::stream_summary_modal::render_stream_summary_modal(self, ctx);
+            } else {
+                self.stream_summary = None;
+            }
+            #[cfg(feature = "mod_mensagens")]
+            if self.has_modification(MOD_EFEITOS_SONOROS) && self.config.sound_effects_enabled {
+                let ringing = self.dm_mod.as_ref().is_some_and(|d| {
+                    d.active_call
+                        .as_ref()
+                        .is_some_and(|c| c.incoming && c.status == "ringing")
+                });
+                if ringing {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    let sfx = self.sound_fx.get_or_insert_with(|| {
+                        Box::new(crate::media::sound_effects::SoundEffectsState::new())
+                    });
+                    sfx.tick_ringtone(true, &self.mixer);
+                }
+            }
+        }
+
+        #[cfg(feature = "mod_discord_rpc")]
+        {
+            if self.has_modification(MOD_DISCORD_RPC) && self.config.discord_rpc.enabled {
+                let uname = self.logged_account.as_ref().map(|a| a.username.as_str());
+                let room = self.current_room.as_deref();
+                let peer_cnt = self
+                    .peers
+                    .iter()
+                    .filter(|p| !p.is_obs() && !p.is_silent_moderator())
+                    .count()
+                    + usize::from(room.is_some());
+                let music_on = self.room_music.as_ref().is_some_and(|m| m.playing);
+                let has_vs = !self.video_sources.is_empty();
+                let rpc = self.discord_rpc_mod.get_or_insert_with(|| {
+                    Box::new(crate::net::discord_rpc::DiscordRpcState::new())
+                });
+                rpc.sync_state(
+                    &self.config.discord_rpc,
+                    uname,
+                    room,
+                    peer_cnt,
+                    self.room_member_limit,
+                    !self.active_screen_slots.is_empty(),
+                    self.camera_active,
+                    music_on,
+                    has_vs,
+                );
+            } else if let Some(mut rpc) = self.discord_rpc_mod.take() {
+                rpc.shutdown();
+            }
+            crate::ui::discord_rpc_modal::render_discord_rpc_modal(self, ctx);
+        }
+
+        #[cfg(feature = "mod_efeitos_camera")]
+        crate::ui::camera_effects_panel::render_camera_effects_modal(self, ctx);
+
+        #[cfg(feature = "mod_camera_celular")]
+        {
+            if self.has_modification(MOD_CAMERA_CELULAR) {
+                let changed = self
+                    .phone_cam_mod
+                    .as_mut()
+                    .is_some_and(|pc| !pc.open && pc.poll_events());
+                if changed {
+                    if self.phone_cam_mod.as_ref().is_some_and(|pc| pc.stream_active) {
+                        self.activate_phone_camera_source();
+                    } else {
+                        self.deactivate_phone_camera_source();
+                    }
+                }
+                crate::ui::phone_camera_panel::render_phone_camera_modal(self, ctx);
+            } else if let Some(mut pc) = self.phone_cam_mod.take() {
+                pc.disconnect();
+                self.deactivate_phone_camera_source();
+            }
+        }
+
+        #[cfg(feature = "mod_telas_completas")]
+        {
+            let native_on = self.has_modification(MOD_TELAS_COMPLETAS);
+            crate::ui::external_link::set_native_only_mode(native_on);
+            if native_on {
+                while let Some(url) = crate::ui::external_link::take_routed_url() {
+                    let tok = self.config.account_token.clone();
+                    let action = {
+                        let np = self.native_pages_mod.get_or_insert_with(|| {
+                            Box::new(crate::ui::native_pages_view::NativePagesState::new())
+                        });
+                        np.handle_routed_url(&url, tok.as_deref(), ctx)
+                    };
+                    if let Some(act) = action {
+                        use crate::ui::native_pages_view::RoutedAction;
+                        match act {
+                            RoutedAction::JoinRoom(handle) => self.join_room_handle(handle),
+                            RoutedAction::OpenPro => self.open_pro_page(ctx),
+                            RoutedAction::OpenStore => {
+                                #[cfg(feature = "mod_loja")]
+                                if self.has_modification(MOD_LOJA) {
+                                    let st = self.store_mod.get_or_insert_with(|| {
+                                        Box::new(crate::ui::store_view::StoreState::new())
+                                    });
+                                    st.open_with_tab(
+                                        crate::ui::store_view::StoreTab::NameColor,
+                                        tok,
+                                        ctx,
+                                    );
+                                }
+                            }
+                            RoutedAction::OpenThemes => {
+                                #[cfg(feature = "mod_temas")]
+                                if self.has_modification(MOD_TEMAS) {
+                                    let th = self.themes_mod.get_or_insert_with(|| {
+                                        Box::new(crate::ui::themes_view::ThemesState::new())
+                                    });
+                                    th.open_hub(tok, ctx);
+                                }
+                            }
+                            RoutedAction::OpenPages(_tab) => {
+                                #[cfg(feature = "mod_paginas_golive")]
+                                if self.has_modification(MOD_PAGINAS_GOLIVE) {
+                                    let pg = self.pages_mod.get_or_insert_with(|| {
+                                        Box::new(crate::ui::pages_view::PagesState::new())
+                                    });
+                                    pg.open_with_tab(crate::ui::pages_view::PagesTab::Rooms, tok, ctx);
+                                }
+                            }
+                            RoutedAction::OpenProfile(_uid) => {
+                                #[cfg(feature = "mod_perfil")]
+                                if self.has_modification(MOD_PERFIL) {
+                                    self.open_profile_account(_uid);
+                                }
+                            }
+                        }
+                    } else if self.native_pages_mod.as_ref().is_some_and(|n| {
+                        n.open && n.screen == crate::net::native_pages::NativeScreen::ForgotPassword
+                    }) {
+                        self.show_login_box = false;
+                    }
+                }
+            }
+            crate::ui::native_pages_view::render_native_pages_modal(self, ctx);
+        }
+        #[cfg(not(feature = "mod_telas_completas"))]
+        crate::ui::external_link::set_native_only_mode(false);
+
         render_mandatory_update_overlay(self, ctx);
         crate::ui::external_link::render(ctx);
+        #[cfg(feature = "mod_mensagens")]
+        crate::ui::dm_view::render_call_overlay(self, ctx);
         // Tema da sala/vestido: troca a paleta de tudo que foi desenhado (`applyRoomTheme`).
         #[cfg(feature = "mod_temas")]
         if self.has_modification(MOD_TEMAS) {
@@ -5490,8 +6652,14 @@ pub(crate) fn find_free_screen_slot(
 }
 
 pub(crate) fn is_peer_video_channel_active(peer: &PeerInfo, channel: &str) -> bool {
-    if SCREEN_CHANNELS.contains(&channel) {
-        peer.screen.unwrap_or(peer.sharing)
+    if let Some(idx) = SCREEN_CHANNELS.iter().position(|&c| c == channel) {
+        if !peer.screen.unwrap_or(peer.sharing) {
+            return false;
+        }
+        if let Some(n) = peer.screens {
+            return idx == 0 || idx < n;
+        }
+        true
     } else if channel == "camera" {
         peer.camera.unwrap_or(false)
     } else {
@@ -5560,6 +6728,14 @@ mod tests {
         peer.sharing = false;
         assert!(!super::is_peer_video_channel_active(&peer, "screen"));
         assert!(!super::is_peer_video_channel_active(&peer, "screen2"));
+
+        // Contagem explicita de telas (`screens: Some(2)`) mantem screen e screen2 ativos e poda screen3
+        peer.screen = Some(true);
+        peer.screens = Some(2);
+        assert!(super::is_peer_video_channel_active(&peer, "screen"));
+        assert!(super::is_peer_video_channel_active(&peer, "screen2"));
+        assert!(!super::is_peer_video_channel_active(&peer, "screen3"));
+        peer.screens = None;
 
         assert_eq!(
             super::resolve_media_url("/uploads/banner.png").as_deref(),

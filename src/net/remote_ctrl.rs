@@ -40,11 +40,132 @@ pub const PERM_SOUND: u8 = 8;
 pub const BLOCKED_REASONS: [&str; 3] = ["golive", "covered", "elevated"];
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
+pub const OFFICIAL_CAPTION_LANGS: &[(&str, &str)] = &[
+    ("pt", "Português"),
+    ("en", "Inglês"),
+    ("es", "Espanhol"),
+    ("fr", "Francês"),
+    ("de", "Alemão"),
+    ("it", "Italiano"),
+    ("nl", "Holandês"),
+    ("pl", "Polonês"),
+    ("ru", "Russo"),
+    ("uk", "Ucraniano"),
+    ("tr", "Turco"),
+    ("ar", "Árabe"),
+    ("hi", "Hindi"),
+    ("ja", "Japonês"),
+    ("ko", "Coreano"),
+    ("zh", "Chinês"),
+    ("id", "Indonésio"),
+    ("vi", "Vietnamita"),
+    ("sv", "Sueco"),
+];
+
+pub fn caption_lang_label(code: &str) -> &str {
+    if code.is_empty() {
+        return "Desligada";
+    }
+    if code == "auto" {
+        return "Auto";
+    }
+    OFFICIAL_CAPTION_LANGS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, lbl)| *lbl)
+        .unwrap_or(code)
+}
+
 #[derive(Debug, Clone)]
 pub struct TranscriptLine {
+    pub line_id: String,
     pub speaker: String,
     pub text: String,
     pub translated: Option<String>,
+    pub lang: Option<String>,
+    pub ts_ms: u64,
+    pub dur_ms: u64,
+}
+
+fn fmt_srt_time(ms: u64, comma: char) -> String {
+    let total_s = ms / 1000;
+    let rem_ms = ms % 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    format!("{h:02}:{m:02}:{s:02}{comma}{rem_ms:03}")
+}
+
+fn format_line_body(line: &TranscriptLine, keep_original: bool) -> String {
+    match line.translated.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tr) if !keep_original => tr.to_string(),
+        Some(tr) => format!("{} ({tr})", line.text),
+        None => line.text.clone(),
+    }
+}
+
+pub fn format_transcript_txt(lines: &[TranscriptLine], keep_original: bool) -> String {
+    lines
+        .iter()
+        .map(|l| format!("{}: {}", l.speaker, format_line_body(l, keep_original)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn format_transcript_srt(lines: &[TranscriptLine], keep_original: bool) -> String {
+    let base_ts = lines.first().map(|l| l.ts_ms).unwrap_or(0);
+    let mut out = String::new();
+    for (idx, l) in lines.iter().enumerate() {
+        let start = l.ts_ms.saturating_sub(base_ts);
+        let dur = l.dur_ms.clamp(800, 30_000);
+        let end = start + dur;
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}: {}\n\n",
+            idx + 1,
+            fmt_srt_time(start, ','),
+            fmt_srt_time(end, ','),
+            l.speaker,
+            format_line_body(l, keep_original)
+        ));
+    }
+    out
+}
+
+pub fn format_transcript_vtt(lines: &[TranscriptLine], keep_original: bool) -> String {
+    let base_ts = lines.first().map(|l| l.ts_ms).unwrap_or(0);
+    let mut out = String::from("WEBVTT\n\n");
+    for (idx, l) in lines.iter().enumerate() {
+        let start = l.ts_ms.saturating_sub(base_ts);
+        let dur = l.dur_ms.clamp(800, 30_000);
+        let end = start + dur;
+        out.push_str(&format!(
+            "{}\n{} --> {}\n<v {}>{}</v>\n\n",
+            idx + 1,
+            fmt_srt_time(start, '.'),
+            fmt_srt_time(end, '.'),
+            l.speaker,
+            format_line_body(l, keep_original)
+        ));
+    }
+    out
+}
+
+pub fn format_transcript_md(
+    lines: &[TranscriptLine],
+    summary: Option<&str>,
+    keep_original: bool,
+) -> String {
+    let mut out = String::from("# Transcricao da Chamada — Go Live\n\n");
+    if let Some(s) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("## Resumo\n\n");
+        out.push_str(s);
+        out.push_str("\n\n");
+    }
+    out.push_str("## Falas\n\n");
+    for l in lines {
+        out.push_str(&format!("- **{}:** {}\n", l.speaker, format_line_body(l, keep_original)));
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,10 +617,10 @@ pub fn inject_wire_packet(pkt: &WirePacket, allow_keyboard: bool) -> bool {
             let (flag, mdata) = match (button, down) {
                 (0, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
                 (0, false) => (MOUSEEVENTF_LEFTUP, 0u32),
-                (1, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
-                (1, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
-                (2, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
-                (2, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+                (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
+                (1, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+                (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+                (2, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
                 (3, true) => (MOUSEEVENTF_XDOWN, 1u32),
                 (3, false) => (MOUSEEVENTF_XUP, 1u32),
                 (4, true) => (MOUSEEVENTF_XDOWN, 2u32),
@@ -528,10 +649,10 @@ pub fn inject_wire_packet(pkt: &WirePacket, allow_keyboard: bool) -> bool {
             let (flag, mdata) = match (button, down) {
                 (0, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
                 (0, false) => (MOUSEEVENTF_LEFTUP, 0u32),
-                (1, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
-                (1, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
-                (2, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
-                (2, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+                (1, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
+                (1, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+                (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+                (2, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
                 (3, true) => (MOUSEEVENTF_XDOWN, 1u32),
                 (3, false) => (MOUSEEVENTF_XUP, 1u32),
                 (4, true) => (MOUSEEVENTF_XDOWN, 2u32),
@@ -837,5 +958,30 @@ mod tests {
         assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
         assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16_000);
         assert_eq!(wav.len(), 44 + 8);
+    }
+
+    #[test]
+    fn caption_languages_and_exporters_work() {
+        assert_eq!(OFFICIAL_CAPTION_LANGS.len(), 19);
+        assert_eq!(caption_lang_label("pt"), "Português");
+        assert_eq!(caption_lang_label("ja"), "Japonês");
+        let lines = vec![TranscriptLine {
+            line_id: "l1".into(),
+            speaker: "Ana".into(),
+            text: "Hello".into(),
+            translated: Some("Olá".into()),
+            lang: Some("en".into()),
+            ts_ms: 1_000,
+            dur_ms: 2_000,
+        }];
+        let srt = format_transcript_srt(&lines, false);
+        assert!(srt.contains("00:00:00,000 --> 00:00:02,000"));
+        assert!(srt.contains("Ana: Olá"));
+        let vtt = format_transcript_vtt(&lines, true);
+        assert!(vtt.starts_with("WEBVTT"));
+        assert!(vtt.contains("<v Ana>Hello (Olá)</v>"));
+        let md = format_transcript_md(&lines, Some("Resumo teste"), true);
+        assert!(md.contains("## Resumo"));
+        assert!(md.contains("Ana:** Hello (Olá)"));
     }
 }

@@ -127,6 +127,45 @@ fn menu_items(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, close: &mut bool) {
         }
     }
 
+    // "Modo Streamer" (`mod_modo_streamer`): destaque no topo do menu "⋯" quando o mod está ativo.
+    #[cfg(feature = "mod_modo_streamer")]
+    if app.has_modification(crate::config::MOD_MODO_STREAMER) {
+        divider(ui);
+        let on = app.config.streamer_mode;
+        if toggle_row(
+            ui,
+            "Modo Streamer",
+            on,
+            true,
+            "Oculta o código da sala e libera links autenticados para Browser Source do OBS.",
+            &|p, c, col| svg_icon::paint(p, "md_videocam", svg_icon::MD_VIDEOCAM, c, 15.0, col),
+        ) {
+            app.config.streamer_mode = !on;
+            app.config.save();
+            app.send_ws_json(crate::net::obs_token::ws_streamer_mode(app.config.streamer_mode));
+            if app.config.streamer_mode {
+                let st = app.streamer_mod.get_or_insert_with(|| {
+                    Box::new(crate::ui::streamer_mode_modal::StreamerModeModState::new())
+                });
+                st.open_info();
+                *close = true;
+            }
+        }
+        if row(
+            ui,
+            "Painel OBS e Modo Streamer",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_outline_settings", svg_icon::MD_OUTLINE_SETTINGS, c, 15.0, col), TEXT_SECONDARY)),
+            None,
+        ) {
+            let st = app.streamer_mod.get_or_insert_with(|| {
+                Box::new(crate::ui::streamer_mode_modal::StreamerModeModState::new())
+            });
+            st.open_info();
+            *close = true;
+        }
+    }
+
     // "Usar o tema da sala" (`RoomThemeToggle`), entre divisórias, como o bloco de tema do site.
     #[cfg(feature = "mod_temas")]
     if app.has_modification(crate::config::MOD_TEMAS) {
@@ -210,6 +249,119 @@ fn menu_items(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, close: &mut bool) {
                 .get_or_insert_with(|| Box::new(crate::ui::remote_ctrl_view::RemoteCtrlModState::new()));
             rc.accepting_requests = !on;
             app.send_ws_json(crate::net::remote_ctrl::ws_remote_open(!on));
+        }
+    }
+
+    // "Presentes / Resgatar código" (Core) e "Mensagens diretas" (quando `mod_mensagens` ativo).
+    divider(ui);
+    if row(
+        ui,
+        "Resgatar código / Presentes",
+        ZINC_300,
+        Some((&|p, c, col| svg_icon::paint(p, "md_card_giftcard", svg_icon::MD_CARD_GIFTCARD, c, 15.0, col), EMERALD_600)),
+        None,
+    ) {
+        app.open_gift_claim(None, ui.ctx());
+        *close = true;
+    }
+    #[cfg(feature = "mod_mensagens")]
+    if app.has_modification(crate::config::MOD_MENSAGENS) && app.logged_account.is_some() {
+        let unread = app.dm_mod.as_ref().map_or(0, |d| d.total_unread);
+        let badge_txt = if unread > 0 { format!("{unread}") } else { String::new() };
+        if row(
+            ui,
+            "Mensagens diretas",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_chat_bubble_outline", svg_icon::MD_CHAT_BUBBLE_OUTLINE, c, 15.0, col), SKY_500)),
+            (!badge_txt.is_empty()).then_some((badge_txt.as_str(), EMERALD_600)),
+        ) {
+            app.open_dm_inbox_route(ui.ctx());
+            *close = true;
+        }
+    }
+
+    // "Efeitos sonoros" (`mod_efeitos_sonoros`) e "Atalhos de teclado" (`mod_atalhos`).
+    #[cfg(feature = "mod_efeitos_sonoros")]
+    if app.has_modification(crate::config::MOD_EFEITOS_SONOROS) {
+        divider(ui);
+        if toggle_row(
+            ui,
+            "Efeitos sonoros",
+            app.config.sound_effects_enabled,
+            true,
+            "Toca sons suaves quando alguém entra/sai da sala, compartilha tela ou envia menção.",
+            &|p, c, col| svg_icon::paint(p, "md_music_note", svg_icon::MD_MUSIC_NOTE, c, 15.0, col),
+        ) {
+            app.config.sound_effects_enabled = !app.config.sound_effects_enabled;
+            app.config.save();
+        }
+    }
+    #[cfg(feature = "mod_atalhos")]
+    if app.has_modification(crate::config::MOD_ATALHOS) {
+        if row(
+            ui,
+            "Atalhos de teclado",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_outline_settings", svg_icon::MD_OUTLINE_SETTINGS, c, 15.0, col), TEXT_SECONDARY)),
+            None,
+        ) {
+            let st = app.shortcuts_mod.get_or_insert_with(|| {
+                Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+            });
+            st.open = true;
+            *close = true;
+        }
+    }
+
+    // "Fundo virtual e efeitos" (`mod_efeitos_camera`) e "Câmera pelo celular (QR)" (`mod_camera_celular`).
+    #[cfg(feature = "mod_efeitos_camera")]
+    if app.has_modification(crate::config::MOD_EFEITOS_CAMERA) {
+        if row(
+            ui,
+            "Fundo virtual e efeitos",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_videocam", svg_icon::MD_VIDEOCAM, c, 15.0, col), EMERALD_600)),
+            None,
+        ) {
+            let fx = app.camera_effects_mod.get_or_insert_with(|| {
+                Box::new(crate::ui::camera_effects_panel::CameraEffectsModState::new())
+            });
+            fx.open = true;
+            *close = true;
+        }
+    }
+    #[cfg(feature = "mod_camera_celular")]
+    if app.has_modification(crate::config::MOD_CAMERA_CELULAR) {
+        let on = app.phone_cam_mod.as_ref().is_some_and(|p| p.stream_active);
+        if row(
+            ui,
+            "Câmera pelo celular (QR)",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_videocam", svg_icon::MD_VIDEOCAM, c, 15.0, col), SKY_500)),
+            on.then_some(("ATIVA", EMERALD_600)),
+        ) {
+            let pc = app.phone_cam_mod.get_or_insert_with(|| {
+                Box::new(crate::net::phone_camera::PhoneCamModState::new())
+            });
+            pc.open = true;
+            *close = true;
+        }
+    }
+    #[cfg(feature = "mod_telas_completas")]
+    if app.has_modification(crate::config::MOD_TELAS_COMPLETAS) {
+        if row(
+            ui,
+            "Central Go Live (Todas as Telas)",
+            ZINC_300,
+            Some((&|p, c, col| svg_icon::paint(p, "md_public", svg_icon::MD_PUBLIC, c, 15.0, col), EMERALD_600)),
+            None,
+        ) {
+            let tok = app.config.account_token.clone();
+            let np = app.native_pages_mod.get_or_insert_with(|| {
+                Box::new(crate::ui::native_pages_view::NativePagesState::new())
+            });
+            np.open_screen(crate::net::native_pages::NativeScreen::AccountHub, tok.as_deref(), ui.ctx());
+            *close = true;
         }
     }
 

@@ -159,6 +159,7 @@ pub fn render_user_settings_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) 
         if switched == Some(UserSettingsTab::Audio) {
             app.cached_mic_devices = MicCapture::list_input_devices();
             app.cached_speaker_devices = AudioMixer::list_output_devices();
+            app.refresh_camera_devices();
         }
 
         match app.user_settings_tab {
@@ -359,6 +360,29 @@ fn render_audio_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
                         });
                     ui.end_row();
 
+                    ui.label(RichText::new("Câmera:").size(12.0).color(TEXT_SECONDARY));
+                    if app.cached_camera_devices.is_empty() {
+                        app.refresh_camera_devices();
+                    }
+                    let cams = app.cached_camera_devices.clone();
+                    let cur_cam = cams
+                        .iter()
+                        .find(|c| c.index == app.config.selected_camera_index)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Câmera Padrão".to_string());
+                    egui::ComboBox::from_id_salt("app_opt_cam_combo")
+                        .selected_text(cur_cam)
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for cam in cams {
+                                let sel = app.config.selected_camera_index == cam.index;
+                                if ui.selectable_label(sel, &cam.name).clicked() {
+                                    app.select_camera_index(cam.index);
+                                }
+                            }
+                        });
+                    ui.end_row();
+
                     ui.label(RichText::new("Resolucao:").size(12.0).color(TEXT_SECONDARY));
                     egui::ComboBox::from_id_salt("app_opt_res_inline")
                         .selected_text(app.config.share_resolution.label())
@@ -443,12 +467,36 @@ fn render_audio_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
 
             if ui
                 .checkbox(
+                    &mut app.config.noise_suppression_enabled,
+                    "Supressão de ruído no microfone (reduz chiado/ventoinha)",
+                )
+                .changed()
+            {
+                app.mic
+                    .state
+                    .set_noise_suppression(app.config.noise_suppression_enabled);
+                app.config.save();
+            }
+
+            if ui
+                .checkbox(
                     &mut app.config.share_audio,
                     "Compartilhar som do sistema por padrao",
                 )
                 .changed()
             {
                 app.config.save();
+            }
+
+            #[cfg(feature = "mod_atalhos")]
+            if app.has_modification(crate::config::MOD_ATALHOS) {
+                ui.add_space(4.0);
+                if ui.button("Configurar atalhos globais de teclado...").clicked() {
+                    let st = app.shortcuts_mod.get_or_insert_with(|| {
+                        Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                    });
+                    st.open = true;
+                }
             }
         });
 }
@@ -684,6 +732,69 @@ fn render_system_tab(app: &mut GoLiveLiteApp, ui: &mut egui::Ui, ctx: &egui::Con
                 .changed()
             {
                 app.set_minimize_to_tray_on_close(close_to_tray);
+            }
+
+            #[cfg(feature = "mod_efeitos_sonoros")]
+            if app.has_modification(crate::config::MOD_EFEITOS_SONOROS) {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut app.config.sound_effects_enabled, "Efeitos sonoros do Go Live")
+                        .changed()
+                    {
+                        app.config.save();
+                    }
+                    if ui.small_button("Testar som").clicked() {
+                        if !app.config.sound_effects_enabled {
+                            app.config.sound_effects_enabled = true;
+                            app.config.save();
+                        }
+                        if app.current_room.is_none() {
+                            let _ = app.mixer.start(app.config.speaker_device_name.as_deref());
+                        }
+                        app.play_sound_cue("mention");
+                    }
+                    if ui
+                        .small_button("Ver resumo")
+                        .on_hover_text("Abrir cartão de resumo pós-transmissão")
+                        .clicked()
+                    {
+                        if app.config.hide_stream_summary {
+                            app.config.hide_stream_summary = false;
+                            app.config.save();
+                        }
+                        let st = app.stream_summary.get_or_insert_with(|| {
+                            Box::new(crate::ui::stream_summary_modal::StreamSummaryTracker::new())
+                        });
+                        st.open_preview();
+                    }
+                });
+            }
+
+            #[cfg(feature = "mod_atalhos")]
+            if app.has_modification(crate::config::MOD_ATALHOS) {
+                if ui.button("Configurar atalhos globais de teclado...").clicked() {
+                    let st = app.shortcuts_mod.get_or_insert_with(|| {
+                        Box::new(crate::ui::shortcuts_modal::ShortcutsModState::new())
+                    });
+                    st.open = true;
+                }
+            }
+
+            #[cfg(feature = "mod_modo_streamer")]
+            if app.has_modification(crate::config::MOD_MODO_STREAMER) {
+                if ui.button("Configurar Modo Streamer e Fonte OBS...").clicked() {
+                    let st = app.streamer_mod.get_or_insert_with(|| {
+                        Box::new(crate::ui::streamer_mode_modal::StreamerModeModState::new())
+                    });
+                    st.open_info();
+                }
+            }
+
+            #[cfg(feature = "mod_discord_rpc")]
+            if app.has_modification(crate::config::MOD_DISCORD_RPC) {
+                if ui.button("Configurar Discord Rich Presence...").clicked() {
+                    app.show_discord_rpc_modal = true;
+                }
             }
         });
 

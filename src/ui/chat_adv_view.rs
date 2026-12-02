@@ -98,6 +98,8 @@ pub enum ChatAdvEvent {
         res: Result<CustomEmojiSet, String>,
     },
     MediaSent(Result<(), String>),
+    PhotoCaptureFailed(String),
+    PhotoPreviewError(String),
     ViewOnceStatusLoaded(String, Result<ViewOnceStatus, String>),
     ViewOnceOpenedRes {
         id: String,
@@ -134,9 +136,22 @@ pub struct ChatAdvState {
     pub vo_fetching: HashSet<String>,
     pub vo_viewer: Option<ActiveViewOnceViewer>,
     pub lightbox_url: Option<String>,
+    pub photo_modal_open: bool,
+    pub photo_preview_tex: Option<egui::TextureHandle>,
+    pub photo_latest_rgba: Arc<std::sync::Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    pub photo_stop: Option<Arc<AtomicBool>>,
+    pub photo_err: Option<String>,
     picking_files: bool,
     tx: mpsc::UnboundedSender<ChatAdvEvent>,
     rx: mpsc::UnboundedReceiver<ChatAdvEvent>,
+}
+
+impl Drop for ChatAdvState {
+    fn drop(&mut self) {
+        if let Some(stop) = self.photo_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ChatAdvState {
@@ -169,9 +184,26 @@ impl ChatAdvState {
             vo_fetching: HashSet::new(),
             vo_viewer: None,
             lightbox_url: None,
+            photo_modal_open: false,
+            photo_preview_tex: None,
+            photo_latest_rgba: Arc::new(std::sync::Mutex::new(None)),
+            photo_stop: None,
+            photo_err: None,
             picking_files: false,
             tx,
             rx,
+        }
+    }
+
+    pub fn close_photo_modal(&mut self) {
+        self.photo_modal_open = false;
+        self.photo_preview_tex = None;
+        self.photo_err = None;
+        if let Some(stop) = self.photo_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.photo_latest_rgba.lock() {
+            *g = None;
         }
     }
 
@@ -190,9 +222,20 @@ impl ChatAdvState {
         self.vo_fetching.clear();
         self.vo_viewer = None;
         self.lightbox_url = None;
+        self.close_photo_modal();
     }
 
     pub fn start_pick_files(&mut self, ctx: &egui::Context) {
+        self.start_pick_files_filtered("Anexar arquivo no chat", "Todos os arquivos", "*.*", ctx);
+    }
+
+    pub fn start_pick_files_filtered(
+        &mut self,
+        title: &'static str,
+        filter_label: &'static str,
+        filter_pattern: &'static str,
+        ctx: &egui::Context,
+    ) {
         if self.picking_files || self.uploading {
             return;
         }
@@ -203,7 +246,11 @@ impl ChatAdvState {
         std::thread::Builder::new()
             .name("golive-chat-pick".into())
             .spawn(move || {
-                let paths = crate::ui::file_pick::pick_files_blocking("Anexar arquivo no chat");
+                let paths = crate::ui::file_pick::pick_files_with_filter_blocking(
+                    title,
+                    filter_label,
+                    filter_pattern,
+                );
                 let mut entries = Vec::new();
                 for path in paths {
                     let name = path
@@ -229,6 +276,189 @@ impl ChatAdvState {
                 ctx_c.request_repaint();
             })
             .ok();
+    }
+
+    pub fn attach_captured_photo_rgba(&mut self, w: u32, h: u32, rgba: &[u8], ctx: &egui::Context) {
+        if self.uploading || self.pending_files.len() >= 5 {
+            return;
+        }
+        match crate::media::image_decode::encode_rgba_to_png(w, h, rgba) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "golive-foto-{}.png",
+                    crate::net::signaling::now_epoch_ms()
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("foto.png")
+                            .to_string();
+                        self.pending_files.push(PendingFileEntry {
+                            path,
+                            name,
+                            size: png.len() as u64,
+                            mime: "image/png".to_string(),
+                            view_once: false,
+                            watermark: true,
+                        });
+                        self.upload_error = None;
+                        self.upload_status = None;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => {
+                        self.upload_error = Some(format!("Falha ao salvar foto: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.upload_error = Some(format!("Falha ao codificar foto: {e}"));
+            }
+        }
+    }
+
+    pub fn start_capture_photo_async(&mut self, device_index: usize, ctx: &egui::Context) {
+        if self.picking_files || self.uploading {
+            return;
+        }
+        self.picking_files = true;
+        self.upload_error = None;
+        self.upload_status = Some("Capturando foto da câmera...".to_string());
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        std::thread::Builder::new()
+            .name("golive-chat-photo".into())
+            .spawn(move || {
+                match crate::media::camera_capture::capture_photo_rgba(device_index) {
+                    Ok((w, h, rgba)) => {
+                        if let Ok(png) = crate::media::image_decode::encode_rgba_to_png(w, h, &rgba) {
+                            let path = std::env::temp_dir().join(format!(
+                                "golive-foto-{}.png",
+                                crate::net::signaling::now_epoch_ms()
+                            ));
+                            if std::fs::write(&path, &png).is_ok() {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("foto.png")
+                                    .to_string();
+                                let _ = tx.send(ChatAdvEvent::FilesPicked(vec![PendingFileEntry {
+                                    path,
+                                    name,
+                                    size: png.len() as u64,
+                                    mime: "image/png".to_string(),
+                                    view_once: false,
+                                    watermark: true,
+                                }]));
+                                ctx_c.request_repaint();
+                                return;
+                            }
+                        }
+                        let _ = tx.send(ChatAdvEvent::PhotoCaptureFailed(
+                            "Falha ao salvar foto capturada.".to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ChatAdvEvent::PhotoCaptureFailed(e));
+                    }
+                }
+                ctx_c.request_repaint();
+            })
+            .ok();
+    }
+
+    /// Abre o modal central de pré-visualização da câmera antes de anexar a foto ao chat.
+    pub fn open_photo_modal(
+        &mut self,
+        camera_already_active: bool,
+        device_index: usize,
+        ctx: &egui::Context,
+    ) {
+        self.close_photo_modal();
+        self.upload_error = None;
+        self.upload_status = None;
+        self.photo_modal_open = true;
+
+        if camera_already_active {
+            ctx.request_repaint();
+            return;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        self.photo_stop = Some(stop.clone());
+        let latest = self.photo_latest_rgba.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        std::thread::Builder::new()
+            .name("golive-chat-photo-preview".into())
+            .spawn(move || {
+                let mut cap = crate::media::camera_capture::CameraCapturer::new_with_index(device_index);
+                if !cap.is_hardware() {
+                    let _ = tx.send(ChatAdvEvent::PhotoPreviewError(
+                        "Nenhuma câmera física detectada no dispositivo.".to_string(),
+                    ));
+                    ctx_c.request_repaint();
+                    return;
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    let frame = cap.capture_frame(640, 360);
+                    if frame.len() == 640 * 360 * 4 {
+                        if let Ok(mut g) = latest.lock() {
+                            *g = Some((640, 360, frame.to_vec()));
+                        }
+                        ctx_c.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+            })
+            .ok();
+        ctx.request_repaint();
+    }
+
+    pub fn try_paste_clipboard(&mut self, ctx: &egui::Context) -> bool {
+        if self.uploading {
+            return false;
+        }
+        let paths = read_clipboard_image_or_files();
+        if paths.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        for path in paths {
+            if self.pending_files.len() >= 10 {
+                break;
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("imagem.png")
+                .to_string();
+            if is_blocked_filename(&name) {
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                continue;
+            }
+            let mime = guess_mime_type(&path).to_string();
+            self.pending_files.push(PendingFileEntry {
+                path,
+                name,
+                size,
+                mime,
+                view_once: false,
+                watermark: true,
+            });
+            added = true;
+        }
+        if added {
+            self.upload_error = None;
+            self.upload_status = None;
+            ctx.request_repaint();
+        }
+        added
     }
 
     pub fn trigger_gif_search_if_due(&mut self, ctx: &egui::Context) {
@@ -405,6 +635,7 @@ impl ChatAdvState {
             match ev {
                 ChatAdvEvent::FilesPicked(list) => {
                     self.picking_files = false;
+                    self.upload_status = None;
                     for item in list {
                         if self.pending_files.len() >= 5 {
                             break;
@@ -413,6 +644,14 @@ impl ChatAdvState {
                             self.pending_files.push(item);
                         }
                     }
+                }
+                ChatAdvEvent::PhotoCaptureFailed(err) => {
+                    self.picking_files = false;
+                    self.upload_status = None;
+                    self.upload_error = Some(err);
+                }
+                ChatAdvEvent::PhotoPreviewError(err) => {
+                    self.photo_err = Some(err);
                 }
                 ChatAdvEvent::GifsLoaded { query, res } => {
                     if query == self.gif_last_sent_query {
@@ -1022,6 +1261,160 @@ pub fn render_view_once_and_lightbox_modals(app: &mut GoLiveLiteApp, ctx: &egui:
     }
 }
 
+/// Modal centralizado para pré-visualizar a câmera antes de clicar em "Tirar foto" no chat.
+pub fn render_chat_photo_capture_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    let Some(is_open) = app.chat_adv.as_ref().map(|ca| ca.photo_modal_open) else {
+        return;
+    };
+    if !is_open {
+        return;
+    }
+
+    let mut latest_snap: Option<(u32, u32, Vec<u8>)> = None;
+    let mut err_msg: Option<String> = None;
+    if let Some(ref mut ca) = app.chat_adv {
+        err_msg = ca.photo_err.clone();
+        if let Ok(g) = ca.photo_latest_rgba.lock() {
+            if let Some((w, h, ref rgba)) = *g {
+                latest_snap = Some((w, h, rgba.clone()));
+            }
+        }
+        if let Some((w, h, ref rgba)) = latest_snap {
+            let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            if rgba.len() == expected && w > 0 && h > 0 {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+                match ca.photo_preview_tex {
+                    Some(ref mut tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        ca.photo_preview_tex = Some(ctx.load_texture(
+                            "chat_photo_capture_preview",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keep_open = true;
+    let mut should_close = false;
+    let mut take_photo = false;
+    let preview_size = Vec2::new(440.0, 248.0);
+
+    crate::ui::theme::centered_movable_window(
+        "Tirar foto para o chat",
+        "golive_chat_photo_capture_modal",
+        ctx,
+        Vec2::new(480.0, 390.0),
+    )
+    .open(&mut keep_open)
+    .resizable(false)
+    .fixed_size(Vec2::new(480.0, 390.0))
+    .frame(
+        egui::Frame::window(&ctx.style())
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(14.0))
+            .inner_margin(egui::Margin::same(16.0)),
+    )
+    .show(ctx, |ui| {
+        ui.label(
+            RichText::new("Pré-visualização da câmera")
+                .size(13.0)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(8.0);
+
+        let (box_rect, _) = ui.allocate_exact_size(preview_size, egui::Sense::hover());
+        ui.painter().rect_filled(box_rect, Rounding::same(10.0), BG_TILE);
+        ui.painter()
+            .rect_stroke(box_rect, Rounding::same(10.0), Stroke::new(1.0_f32, BORDER_SUBTLE));
+
+        if let Some(tid) = app
+            .chat_adv
+            .as_ref()
+            .and_then(|ca| ca.photo_preview_tex.as_ref().map(|t| (t.id(), t.size_vec2())))
+        {
+            let (tex_id, tsz) = tid;
+            let tsz = tsz.max(Vec2::splat(1.0));
+            let scale = (box_rect.width() / tsz.x).min(box_rect.height() / tsz.y);
+            let draw_sz = tsz * scale;
+            let draw_rect = egui::Rect::from_center_size(box_rect.center(), draw_sz);
+            ui.painter().image(
+                tex_id,
+                draw_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if let Some(ref err) = err_msg {
+            ui.painter().text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                err,
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(248, 113, 113),
+            );
+        } else {
+            ui.painter().text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Iniciando câmera...",
+                egui::FontId::proportional(13.0),
+                TEXT_MUTED,
+            );
+        }
+
+        ui.add_space(12.0);
+        let can_capture = latest_snap.is_some();
+        ui.horizontal(|ui| {
+            let cap_btn = egui::Button::new(
+                RichText::new("📷 Tirar foto")
+                    .size(13.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(if can_capture { EMERALD } else { BG_ELEVATED })
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(160.0, 36.0));
+            if ui.add_enabled(can_capture, cap_btn).clicked() {
+                take_photo = true;
+            }
+            ui.add_space(8.0);
+            let cancel_btn = egui::Button::new(
+                RichText::new("Cancelar")
+                    .size(13.0)
+                    .color(TEXT_PRIMARY),
+            )
+            .fill(BG_ELEVATED)
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(110.0, 36.0));
+            if ui.add(cancel_btn).clicked() {
+                should_close = true;
+            }
+        });
+    });
+
+    if take_photo {
+        if let Some((w, h, rgba)) = latest_snap {
+            if let Some(ref mut ca) = app.chat_adv {
+                ca.close_photo_modal();
+                ca.attach_captured_photo_rgba(w, h, &rgba, ctx);
+            }
+            return;
+        }
+    }
+
+    if !keep_open || should_close {
+        if let Some(ref mut ca) = app.chat_adv {
+            ca.close_photo_modal();
+        }
+        return;
+    }
+
+    ctx.request_repaint_after(Duration::from_millis(45));
+}
+
 fn parse_wav_pcm_mono(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -1135,4 +1528,41 @@ fn spawn_vo_audio_play(sample_rate: u32, samples: Vec<f32>, stop: Arc<AtomicBool
 #[allow(dead_code)]
 fn _keep_imports() {
     let _ = (BG_TILE, EMERALD, EMERALD_BRIGHT);
+}
+
+pub fn read_clipboard_image_or_files() -> Vec<PathBuf> {
+    let files = crate::media::image_decode::read_clipboard_hdrop_paths();
+    if !files.is_empty() {
+        return files;
+    }
+    if let Some((w, h, rgba)) = crate::media::image_decode::read_clipboard_image_rgba_max(2048) {
+        if let Ok(png) = crate::media::image_decode::encode_rgba_to_png(w, h, &rgba) {
+            let path = std::env::temp_dir().join(format!(
+                "golive-paste-{}.png",
+                crate::net::signaling::now_epoch_ms()
+            ));
+            if std::fs::write(&path, png).is_ok() {
+                return vec![path];
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    #[test]
+    fn decodes_minimal_32bit_dib_to_png() {
+        let mut dib = vec![0u8; 40 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[40..44].copy_from_slice(&[10, 20, 200, 255]);
+        let (w, h, rgba) =
+            crate::media::image_decode::decode_dib_bytes_to_rgba(&dib, 64, 64).expect("dib");
+        let png = crate::media::image_decode::encode_rgba_to_png(w, h, &rgba).expect("png");
+        assert_eq!(&png[..4], b"\x89PNG");
+    }
 }

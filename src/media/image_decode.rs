@@ -470,6 +470,8 @@ extern "system" {
     fn OpenClipboard(hWndNewOwner: isize) -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(uFormat: u32) -> isize;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -479,64 +481,156 @@ extern "system" {
     fn GlobalSize(hMem: isize) -> usize;
 }
 
-/// Le uma imagem da area de transferencia do Windows (`CF_DIB`) em RGBA8, redimensionando se > 640 px.
-pub fn read_clipboard_image_rgba() -> Option<(u32, u32, Vec<u8>)> {
-    const CF_DIB: u32 = 8;
+#[link(name = "shell32")]
+extern "system" {
+    fn DragQueryFileW(hDrop: isize, iFile: u32, lpszFile: *mut u16, cch: u32) -> u32;
+}
+
+fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     unsafe {
-        if OpenClipboard(0) == 0 {
+        if IsClipboardFormatAvailable(format) == 0 {
             return None;
         }
-        let h_mem = GetClipboardData(CF_DIB);
+        let h_mem = GetClipboardData(format);
         if h_mem == 0 {
-            CloseClipboard();
             return None;
         }
         let size = GlobalSize(h_mem);
         let ptr = GlobalLock(h_mem);
-        if ptr.is_null() || size < 40 {
+        if ptr.is_null() || size == 0 {
             if !ptr.is_null() {
                 GlobalUnlock(h_mem);
             }
-            CloseClipboard();
             return None;
         }
-        let dib = std::slice::from_raw_parts(ptr, size).to_vec();
+        let data = std::slice::from_raw_parts(ptr, size).to_vec();
         GlobalUnlock(h_mem);
+        Some(data)
+    }
+}
+
+fn open_clipboard_with_retry() -> bool {
+    for attempt in 0..4 {
+        if unsafe { OpenClipboard(0) } != 0 {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+    false
+}
+
+/// Le caminhos de arquivos (`CF_HDROP`) da area de transferencia do Windows.
+pub fn read_clipboard_hdrop_paths() -> Vec<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    const CF_HDROP: u32 = 15;
+    let mut out = Vec::new();
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return out;
+        }
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let h_drop = GetClipboardData(CF_HDROP);
+            if h_drop != 0 {
+                let count = DragQueryFileW(h_drop, u32::MAX, std::ptr::null_mut(), 0);
+                for idx in 0..count.min(10) {
+                    let len = DragQueryFileW(h_drop, idx, std::ptr::null_mut(), 0);
+                    if len > 0 && len < 4096 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let copied = DragQueryFileW(h_drop, idx, buf.as_mut_ptr(), len + 1);
+                        if copied > 0 {
+                            let p = std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                                &buf[..copied as usize],
+                            ));
+                            if p.is_file() {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    out
+}
+
+/// Decodifica bytes de `CF_DIB` / `CF_DIBV5` do Windows via WIC construindo cabecalho BMP.
+pub fn decode_dib_bytes_to_rgba(dib: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let hdr_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if hdr_size < 40 || dib.len() < hdr_size {
+        return None;
+    }
+    let width_i = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height_i = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    if width_i <= 0 || height_i == 0 || width_i > 8192 || height_i.abs() > 8192 {
+        return None;
+    }
+    let mut mask_extra = 0usize;
+    if comp == 3 && hdr_size == 40 {
+        mask_extra = 12;
+    }
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+    let palette_bytes = if bpp <= 8 {
+        let entries = if clr_used > 0 { clr_used } else { 1usize << bpp };
+        entries * 4
+    } else {
+        0
+    };
+    let pixel_off = 14 + hdr_size + mask_extra + palette_bytes;
+    let file_size = 14 + dib.len();
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_off as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    decode_image_to_rgba(&bmp, max_w, max_h).ok()
+}
+
+/// Le uma imagem da area de transferencia (`PNG`, `CF_DIB` ou `CF_DIBV5`) em RGBA8, limitando o maior lado a `max_side`.
+pub fn read_clipboard_image_rgba_max(max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+    const PNG_FMT_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+        let png_fmt = RegisterClipboardFormatW(PNG_FMT_NAME.as_ptr());
+        let png_bytes = if png_fmt != 0 {
+            read_clipboard_bytes(png_fmt)
+        } else {
+            None
+        };
+        let dib_bytes = if png_bytes.is_none() {
+            read_clipboard_bytes(CF_DIB).or_else(|| read_clipboard_bytes(CF_DIBV5))
+        } else {
+            None
+        };
         CloseClipboard();
 
-        let hdr_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
-        if hdr_size < 40 || dib.len() < hdr_size {
-            return None;
+        if let Some(bytes) = png_bytes {
+            if let Ok(decoded) = decode_image_to_rgba(&bytes, max_side, max_side) {
+                return Some(decoded);
+            }
         }
-        let width_i = i32::from_le_bytes(dib[4..8].try_into().ok()?);
-        let height_i = i32::from_le_bytes(dib[8..12].try_into().ok()?);
-        let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
-        let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-        if width_i <= 0 || height_i == 0 || width_i > 8192 || height_i.abs() > 8192 {
-            return None;
+        if let Some(dib) = dib_bytes {
+            return decode_dib_bytes_to_rgba(&dib, max_side, max_side);
         }
-        // Construct a full BMP file in memory so WIC handles BI_RGB, BI_BITFIELDS, palettes, top-down & bottom-up uniformly!
-        let mut mask_extra = 0usize;
-        if comp == 3 && hdr_size == 40 {
-            mask_extra = 12; // 3 DWORD bitmasks following BITMAPINFOHEADER
-        }
-        let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
-        let palette_bytes = if bpp <= 8 {
-            let entries = if clr_used > 0 { clr_used } else { 1usize << bpp };
-            entries * 4
-        } else {
-            0
-        };
-        let pixel_off = 14 + hdr_size + mask_extra + palette_bytes;
-        let file_size = 14 + dib.len();
-        let mut bmp = Vec::with_capacity(file_size);
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&(pixel_off as u32).to_le_bytes());
-        bmp.extend_from_slice(&dib);
-        decode_image_to_rgba(&bmp, 640, 640).ok()
+        None
     }
+}
+
+/// Le uma imagem da area de transferencia do Windows (`PNG`/`CF_DIB`) em RGBA8, redimensionando se > 640 px.
+pub fn read_clipboard_image_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    read_clipboard_image_rgba_max(640)
 }
 
 fn is_svg_payload(bytes: &[u8]) -> bool {

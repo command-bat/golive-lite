@@ -115,10 +115,7 @@ fn render_home_user_dropdown(
                             };
                             if render_dropdown_item(ui, &lbl, None) {
                                 app.home_user_menu_open = false;
-                                let tok = app.config.account_token.clone();
-                                app.dm_mod
-                                    .get_or_insert_with(|| Box::new(crate::ui::dm_view::DmCallState::new()))
-                                    .open_inbox(tok, ctx);
+                                app.open_dm_inbox_route(ctx);
                             }
                         }
 
@@ -312,7 +309,11 @@ pub(crate) fn render_home_login_modal(app: &mut GoLiveLiteApp, ctx: &egui::Conte
                                     .sense(Sense::click()),
                             );
                             if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                open_url = Some("https://golive.nemtudo.me/login");
+                                open_url = Some(if crate::ui::external_link::is_native_only_mode() {
+                                    "https://golive.nemtudo.me/forgot-password"
+                                } else {
+                                    "https://golive.nemtudo.me/login"
+                                });
                             }
                         });
                     });

@@ -311,6 +311,34 @@ impl AudioMixer {
         }
     }
 
+    /// Reproduz chimes/tons sintetizados de interface (48 kHz mono) sem alocar threads extras.
+    pub fn push_ui_pcm_48k(&self, samples: &[i16]) {
+        if samples.is_empty() || self.deafened.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut map) = self.queues.lock() {
+            let entry = map
+                .entry("__ui_sfx__".to_string())
+                .or_insert_with(|| PeerAudioQueue::new_for_key("__ui_sfx__"));
+            entry.muted = false;
+            entry.volume = 1.0;
+            let cap = 48_000; // ate 1s de feedback sonoro
+            if entry.samples.len() + samples.len() > cap {
+                let drop_n = (entry.samples.len() + samples.len()) - cap;
+                entry.samples.drain(..drop_n.min(entry.samples.len()));
+            }
+            entry.samples.extend(samples);
+        }
+    }
+
+    pub fn clear_ui_pcm(&self) {
+        if let Ok(mut map) = self.queues.lock() {
+            if let Some(entry) = map.get_mut("__ui_sfx__") {
+                entry.samples.clear();
+            }
+        }
+    }
+
     pub fn is_peer_speaking(&self, source_key: &str, now_ms: u64) -> bool {
         if let Ok(map) = self.queues.lock() {
             if let Some(q) = map.get(source_key) {

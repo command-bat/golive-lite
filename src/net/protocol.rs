@@ -632,6 +632,8 @@ pub struct PeerInfo {
     #[serde(default)]
     pub screen: Option<bool>,
     #[serde(default)]
+    pub screens: Option<usize>,
+    #[serde(default)]
     pub camera: Option<bool>,
     #[serde(default)]
     pub phone_camera: Option<bool>,
@@ -770,6 +772,8 @@ pub struct VideoSource {
     pub video_id: String,
     #[serde(default)]
     pub playlist_id: Option<String>,
+    #[serde(default)]
+    pub playlist_index: Option<u32>,
     #[serde(default)]
     pub added_by_id: String,
     #[serde(default)]
@@ -1456,6 +1460,12 @@ pub struct SignalData {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 #[cfg(test)]

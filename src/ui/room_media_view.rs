@@ -65,6 +65,155 @@ pub fn render_music_bar(app: &mut GoLiveLiteApp, ui: &mut egui::Ui) {
     if !app.has_modification(crate::config::MOD_MIDIA_SALA) {
         return;
     }
+
+    // Arquivos locais em modo "music" (seu ou de outro participante) tambem aparecem na barra superior
+    let local_music_slots = app
+        .local_media
+        .as_ref()
+        .map(|m| {
+            m.snapshots()
+                .into_iter()
+                .filter(|s| s.mode == "music")
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut local_cmds: Vec<(String, crate::media::local_media_player::LocalFileCommand)> = Vec::new();
+    let mut stop_slots: Vec<String> = Vec::new();
+    for s in &local_music_slots {
+        if s.playing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        egui::Frame::none()
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, EMERALD))
+            .rounding(Rounding::same(9.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("♫").size(14.0).color(EMERALD_BRIGHT));
+                    ui.label(RichText::new(&s.name).size(12.5).semibold().color(TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(format!(
+                            "Arquivo local • {} • {} / {}",
+                            if s.playing { "Tocando" } else { "Pausado" },
+                            format_duration_pt(s.position_seconds as u64),
+                            format_duration_pt(s.duration as u64),
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        use crate::media::local_media_player::LocalFileCommand;
+                        if ui.small_button("Parar").clicked() {
+                            stop_slots.push(s.channel.clone());
+                        }
+                        if s.count > 1 {
+                            if ui.small_button("⏭").clicked() {
+                                local_cmds.push((s.channel.clone(), LocalFileCommand::Next));
+                            }
+                            if ui.small_button("⏮").clicked() {
+                                local_cmds.push((s.channel.clone(), LocalFileCommand::Previous));
+                            }
+                        }
+                        if ui.small_button("+10s").clicked() {
+                            local_cmds.push((
+                                s.channel.clone(),
+                                LocalFileCommand::Seek(s.position_seconds + 10.0),
+                            ));
+                        }
+                        if ui.small_button("-10s").clicked() {
+                            local_cmds.push((
+                                s.channel.clone(),
+                                LocalFileCommand::Seek((s.position_seconds - 10.0).max(0.0)),
+                            ));
+                        }
+                        let lbl = if s.playing { "Pausar" } else { "Tocar" };
+                        if ui.small_button(lbl).clicked() {
+                            local_cmds.push((s.channel.clone(), LocalFileCommand::TogglePlay));
+                        }
+                    });
+                });
+            });
+    }
+    for (ch, c) in local_cmds {
+        app.control_local_media(&ch, c);
+    }
+    for ch in stop_slots {
+        app.stop_local_media_slot(&ch);
+    }
+
+    // Musica remota em modo "music" enviada por arquivo local de outro peer
+    let remote_music_files: Vec<(String, String, crate::net::protocol::SharedFile)> = app
+        .peers
+        .iter()
+        .flat_map(|p| {
+            p.files
+                .iter()
+                .filter(|f| f.mode == "music")
+                .map(|f| (p.id.clone(), p.name.clone(), f.clone()))
+        })
+        .collect();
+    let is_mgr = app.is_room_manager();
+    let mut remote_file_cmds: Vec<(String, String, &'static str, Option<f64>)> = Vec::new();
+    for (pid, pname, f) in &remote_music_files {
+        let can_ctrl = is_mgr || f.control_mode == "anyone";
+        egui::Frame::none()
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, INDIGO))
+            .rounding(Rounding::same(9.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("♫").size(14.0).color(INDIGO));
+                    ui.label(RichText::new(&f.name).size(12.5).semibold().color(TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(format!(
+                            "por {pname} • {} • {}",
+                            if f.playing { "Tocando" } else { "Pausado" },
+                            format_duration_pt(f.position_seconds as u64)
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    if can_ctrl {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if f.count > 1 {
+                                if ui.small_button("⏭").clicked() {
+                                    remote_file_cmds.push((pid.clone(), f.channel.clone(), "next", None));
+                                }
+                                if ui.small_button("⏮").clicked() {
+                                    remote_file_cmds.push((pid.clone(), f.channel.clone(), "previous", None));
+                                }
+                            }
+                            if ui.small_button("+10s").clicked() {
+                                remote_file_cmds.push((
+                                    pid.clone(),
+                                    f.channel.clone(),
+                                    "seek",
+                                    Some(f.position_seconds + 10.0),
+                                ));
+                            }
+                            if ui.small_button("-10s").clicked() {
+                                remote_file_cmds.push((
+                                    pid.clone(),
+                                    f.channel.clone(),
+                                    "seek",
+                                    Some((f.position_seconds - 10.0).max(0.0)),
+                                ));
+                            }
+                            let lbl = if f.playing { "Pausar" } else { "Tocar" };
+                            if ui.small_button(lbl).clicked() {
+                                remote_file_cmds.push((pid.clone(), f.channel.clone(), "toggle", None));
+                            }
+                        });
+                    }
+                });
+            });
+    }
+    for (pid, ch, act, secs) in remote_file_cmds {
+        app.send_remote_file_control(&pid, &ch, act, secs, None);
+    }
+
     let Some(music) = app.room_music.clone() else {
         return;
     };
@@ -230,6 +379,23 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     let current_music = app.room_music.clone();
     let video_sources = app.video_sources.clone();
     let clock_offset = app.server_clock_offset_ms;
+    let local_file_snaps = app
+        .local_media
+        .as_ref()
+        .map(|m| m.snapshots())
+        .unwrap_or_default();
+    let remote_files: Vec<(String, String, crate::net::protocol::SharedFile)> = app
+        .peers
+        .iter()
+        .flat_map(|p| {
+            p.files
+                .iter()
+                .map(|f| (p.id.clone(), p.name.clone(), f.clone()))
+        })
+        .collect();
+    let mut modal_local_cmds: Vec<(String, crate::media::local_media_player::LocalFileCommand)> = Vec::new();
+    let mut modal_stop_slots: Vec<String> = Vec::new();
+    let mut modal_remote_cmds: Vec<(String, String, &'static str, Option<f64>)> = Vec::new();
 
     // Pre-carrega miniaturas das fontes de video antes do borrow mutavel de room_media_mod.
     let vsrc_thumbs: Vec<Option<egui::TextureId>> = video_sources
@@ -245,7 +411,9 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         .collect();
 
     let mut open = true;
+    let mut close_modal = false;
     let mut cmds: Vec<Value> = Vec::new();
+    let mut pending_embed: Option<crate::ui::embed_player::PendingEmbedWatch> = None;
 
     centered_movable_window(
         "Música e vídeos da sala",
@@ -599,7 +767,7 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     );
                     egui::Frame::none()
                         .fill(BG_TILE)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
@@ -640,14 +808,32 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                                     if can_video && ui.small_button("Remover").clicked() {
                                         cmds.push(ws_video_source_remove(&src.id));
                                     }
-                                    if ui.small_button("Abrir sincronizado").clicked() {
-                                        let base = external_watch_url(&src.kind, &src.video_id);
-                                        let url = if src.kind == "youtube" {
-                                            sync_watch_url(&base, pos as u64)
-                                        } else {
-                                            base
-                                        };
-                                        crate::ui::external_link::request(&url);
+                                    if ui.small_button("Abrir embed").clicked() {
+                                        let is_owner = my_id
+                                            .as_deref()
+                                            .is_some_and(|id| id == src.added_by_id);
+                                        let can_ctrl = src.control_mode == "anyone" || is_mgr || is_owner;
+                                        pending_embed = Some(crate::ui::embed_player::PendingEmbedWatch {
+                                            source_id: src.id.clone(),
+                                            title: format!(
+                                                "[{}] {}",
+                                                src.kind.to_uppercase(),
+                                                src.video_id
+                                            ),
+                                            kind: src.kind.clone(),
+                                            video_id: src.video_id.clone(),
+                                            playlist_id: src.playlist_id.clone(),
+                                            position_secs: src.position_seconds,
+                                            playing: src.playing,
+                                            playback_rate: src.playback_rate,
+                                            playlist_index: src.playlist_index,
+                                            updated_at_ms: src.updated_at,
+                                            can_control: can_ctrl,
+                                            is_sole_controller: is_owner && src.control_mode != "anyone",
+                                            volume: 1.0,
+                                            muted: false,
+                                        });
+                                        close_modal = true;
                                     }
                                     if can_video {
                                         if ui.small_button("+15s").clicked() {
@@ -674,14 +860,127 @@ pub fn render_room_media_modal(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                 }
             });
+
+        if !local_file_snaps.is_empty() || !remote_files.is_empty() {
+            ui.separator();
+            ui.label(
+                RichText::new("Arquivos locais em reprodução (file1..file3)")
+                    .size(13.0)
+                    .semibold()
+                    .color(TEXT_PRIMARY),
+            );
+            for s in &local_file_snaps {
+                egui::Frame::none()
+                    .fill(BG_TILE)
+                    .stroke(Stroke::new(1.0_f32, EMERALD))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(format!("[{}] {}", s.channel.to_uppercase(), s.name)).size(12.0).semibold().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • {} / {} ({}/{})",
+                                        if s.playing { "Tocando" } else { "Pausado" },
+                                        format_duration_pt(s.position_seconds as u64),
+                                        format_duration_pt(s.duration as u64),
+                                        s.index + 1,
+                                        s.count.max(1)
+                                    ))
+                                    .size(11.0)
+                                    .color(EMERALD_BRIGHT),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                use crate::media::local_media_player::LocalFileCommand;
+                                if ui.small_button("Parar").clicked() {
+                                    modal_stop_slots.push(s.channel.clone());
+                                }
+                                if s.count > 1 {
+                                    if ui.small_button("⏭").clicked() {
+                                        modal_local_cmds.push((s.channel.clone(), LocalFileCommand::Next));
+                                    }
+                                    if ui.small_button("⏮").clicked() {
+                                        modal_local_cmds.push((s.channel.clone(), LocalFileCommand::Previous));
+                                    }
+                                }
+                                if ui.small_button("+10s").clicked() {
+                                    modal_local_cmds.push((s.channel.clone(), LocalFileCommand::Seek(s.position_seconds + 10.0)));
+                                }
+                                if ui.small_button("-10s").clicked() {
+                                    modal_local_cmds.push((s.channel.clone(), LocalFileCommand::Seek((s.position_seconds - 10.0).max(0.0))));
+                                }
+                                if ui.small_button(if s.playing { "Pausar" } else { "Tocar" }).clicked() {
+                                    modal_local_cmds.push((s.channel.clone(), LocalFileCommand::TogglePlay));
+                                }
+                            });
+                        });
+                    });
+            }
+            for (pid, pname, f) in &remote_files {
+                let can_ctrl = is_mgr || f.control_mode == "anyone";
+                egui::Frame::none()
+                    .fill(BG_TILE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(format!("[{}] {}", pname, f.name)).size(12.0).semibold().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • {}",
+                                        if f.playing { "Tocando" } else { "Pausado" },
+                                        format_duration_pt(f.position_seconds as u64)
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            });
+                            if can_ctrl {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if f.count > 1 {
+                                        if ui.small_button("⏭").clicked() {
+                                            modal_remote_cmds.push((pid.clone(), f.channel.clone(), "next", None));
+                                        }
+                                        if ui.small_button("⏮").clicked() {
+                                            modal_remote_cmds.push((pid.clone(), f.channel.clone(), "previous", None));
+                                        }
+                                    }
+                                    if ui.small_button("+10s").clicked() {
+                                        modal_remote_cmds.push((pid.clone(), f.channel.clone(), "seek", Some(f.position_seconds + 10.0)));
+                                    }
+                                    if ui.small_button(if f.playing { "Pausar" } else { "Tocar" }).clicked() {
+                                        modal_remote_cmds.push((pid.clone(), f.channel.clone(), "toggle", None));
+                                    }
+                                });
+                            }
+                        });
+                    });
+            }
+        }
     });
 
+    if let Some(req) = pending_embed {
+        app.pending_embed_watch = Some(req);
+    }
     if let Some(ref mut st) = app.room_media_mod {
-        if !open {
+        if !open || close_modal {
             st.open = false;
         }
     }
     for v in cmds {
         app.send_ws_json(v);
+    }
+    for (ch, c) in modal_local_cmds {
+        app.control_local_media(&ch, c);
+    }
+    for ch in modal_stop_slots {
+        app.stop_local_media_slot(&ch);
+    }
+    for (pid, ch, act, secs) in modal_remote_cmds {
+        app.send_remote_file_control(&pid, &ch, act, secs, None);
     }
 }

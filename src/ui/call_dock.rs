@@ -46,9 +46,39 @@ fn dock_button(
 }
 
 pub fn render_call_dock(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
+    // Os botões da chamada encaixada agora ficam no header superior (Home e shell de Grupos/DM)
+    // e no palco 1:1 da DM, sem barra duplicada no canto inferior esquerdo.
+    let _ = (app, ctx);
+}
+
+#[allow(dead_code)]
+fn render_call_dock_legacy(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
     if !app.room_docked {
         return;
     }
+    #[cfg(feature = "mod_grupos")]
+    if app
+        .groups_mod
+        .as_ref()
+        .is_some_and(|g| g.overlay_open && g.show_dms)
+    {
+        return;
+    }
+    #[cfg(feature = "mod_mensagens")]
+    if app
+        .dm_mod
+        .as_ref()
+        .is_some_and(|d| d.open && d.fullscreen_open)
+    {
+        return;
+    }
+    #[cfg(feature = "mod_mensagens")]
+    let is_dm_call = app
+        .dm_mod
+        .as_ref()
+        .is_some_and(|d| d.ongoing_dm_call.is_some());
+    #[cfg(not(feature = "mod_mensagens"))]
+    let is_dm_call = false;
     let Some(room) = app.current_room.clone() else {
         app.room_docked = false;
         return;
@@ -147,7 +177,12 @@ pub fn render_call_dock(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         });
 
     if c.back {
-        app.room_docked = false;
+        if is_dm_call {
+            #[cfg(feature = "mod_mensagens")]
+            app.reopen_ongoing_dm_call(ctx);
+        } else {
+            app.room_docked = false;
+        }
     }
     if c.mic {
         app.toggle_mic();
@@ -165,8 +200,9 @@ pub fn render_call_dock(app: &mut GoLiveLiteApp, ctx: &egui::Context) {
         if sharing {
             app.stop_all_screen_shares();
         } else {
-            // O seletor de tela mora na sala: volta para ela e abre.
-            app.room_docked = false;
+            if !is_dm_call {
+                app.room_docked = false;
+            }
             app.open_share_picker();
         }
     }

@@ -23,6 +23,7 @@ pub struct DmThread {
     pub unread_count: u64,
     pub updated_at: u64,
     pub pinned: bool,
+    pub active_call_room: Option<String>,
 }
 
 fn str_of(v: &Value, k: &str) -> String {
@@ -44,6 +45,20 @@ fn conversation_from(v: &Value) -> Option<DmThread> {
             _ => None,
         }
     });
+    let active_call_room = last.and_then(|m| {
+        if m.get("kind").and_then(Value::as_str) != Some("call") {
+            return None;
+        }
+        let call = m.get("call")?;
+        if call.get("state").and_then(Value::as_str) == Some("ongoing") {
+            call.get("roomHandle")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    });
     Some(DmThread {
         user_id: str_of(user, "id"),
         username: str_of(user, "username"),
@@ -54,6 +69,7 @@ fn conversation_from(v: &Value) -> Option<DmThread> {
         unread_count: v.get("unread").and_then(|x| x.as_u64()).unwrap_or(0),
         updated_at: last.and_then(|m| m.get("ts")).and_then(|x| x.as_u64()).unwrap_or(0),
         pinned: v.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+        active_call_room,
     })
     .filter(|t| !t.user_id.is_empty())
 }
@@ -88,6 +104,23 @@ pub struct DmReplyRef {
     pub text: String,
 }
 
+fn de_bool_lenient<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(match val {
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_i64().is_some_and(|i| i != 0) || n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("false") && t != "0"
+        }
+        Value::Null => false,
+        Value::Array(_) | Value::Object(_) => true,
+    })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DmAttachment {
@@ -105,11 +138,11 @@ pub struct DmAttachment {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub view_once: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub viewed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_lenient")]
     pub watermark: bool,
     #[serde(default)]
     pub token: Option<String>,
@@ -147,6 +180,23 @@ pub struct DmSearchHit {
     pub ts: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DmCallInfo {
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub room_handle: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub ended_at: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DmMessage {
@@ -160,6 +210,8 @@ pub struct DmMessage {
     pub body: String,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub call: Option<DmCallInfo>,
     #[serde(default, alias = "ts")]
     pub created_at: u64,
     #[serde(default)]
@@ -871,4 +923,58 @@ pub fn spawn_sync_active_calls(
             ctx.request_repaint();
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_dm_attachment_with_string_view_once_token() {
+        let raw = json!({
+            "id": "m1",
+            "from": "u1",
+            "text": "foto",
+            "ts": 1700000000000u64,
+            "attachments": [{
+                "id": "att1",
+                "url": "/api/files/att1",
+                "name": "foto.png",
+                "mime": "image/png",
+                "size": 1234,
+                "viewOnce": "792586c6ef72e3204c97d5530bd27015",
+                "viewed": "false",
+                "watermark": 1
+            }]
+        });
+        let msg: DmMessage = serde_json::from_value(raw).expect("parse DmMessage");
+        assert_eq!(msg.attachments.len(), 1);
+        assert!(msg.attachments[0].view_once);
+        assert!(!msg.attachments[0].viewed);
+        assert!(msg.attachments[0].watermark);
+    }
+
+    #[test]
+    fn deserializes_dm_ongoing_call_info() {
+        let raw = json!({
+            "id": "callmsg1",
+            "from": "peer1",
+            "text": "",
+            "kind": "call",
+            "ts": 1700000005000u64,
+            "call": {
+                "callId": "c1",
+                "roomHandle": "dm-room-123",
+                "state": "ongoing",
+                "startedAt": 1700000000000u64,
+                "durationMs": 45000
+            }
+        });
+        let msg: DmMessage = serde_json::from_value(raw).expect("parse DmMessage call");
+        assert_eq!(msg.kind.as_deref(), Some("call"));
+        let c = msg.call.expect("DmCallInfo");
+        assert_eq!(c.state, "ongoing");
+        assert_eq!(c.room_handle, "dm-room-123");
+        assert_eq!(c.duration_ms, Some(45000));
+    }
 }

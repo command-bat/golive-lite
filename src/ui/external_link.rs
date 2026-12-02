@@ -5,6 +5,8 @@
 //! Custo: uma `String` enquanto o aviso esta aberto e nada depois — sem thread, sem timer.
 
 use crate::ui::theme::SemiBoldExt;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use egui::{Align, Color32, CursorIcon, Layout, RichText, Rounding, Stroke, Vec2};
@@ -16,8 +18,38 @@ use crate::ui::theme::{
 
 static PENDING: Mutex<Option<String>> = Mutex::new(None);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+static NATIVE_ONLY_MODE: AtomicBool = AtomicBool::new(false);
+static ROUTED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
-/// Pede para abrir `url` no navegador; o aviso aparece no proximo quadro.
+/// Quando a modificacao `telas_completas` esta ativa, nenhum link sai para navegador externo:
+/// todos os links sao roteados para telas nativas ou para o Inspetor de Links do proprio app.
+pub fn set_native_only_mode(enabled: bool) {
+    NATIVE_ONLY_MODE.store(enabled, Ordering::Release);
+    if enabled {
+        if let Ok(mut p) = PENDING.lock() {
+            *p = None;
+        }
+    }
+}
+
+pub fn is_native_only_mode() -> bool {
+    NATIVE_ONLY_MODE.load(Ordering::Acquire)
+}
+
+/// Abre uma URL HTTP(S) segura diretamente no navegador externo (usada apenas apos aviso explicito
+/// ao usuario em links/embeds opt-in como o YouTube/Twitch/Kick no Modo Lite).
+pub fn open_in_browser_direct(url: &str) {
+    let url = url.trim();
+    if is_safe_http_url(url) {
+        let _ = open_external_url(url);
+    }
+}
+
+pub fn take_routed_url() -> Option<String> {
+    ROUTED.lock().ok().and_then(|mut q| q.pop_front())
+}
+
+/// Pede para abrir `url` no navegador (ou roteia internamente se `telas_completas` estiver ativa).
 /// URLs que nao sao http(s) sao ignoradas (mesma regra de `open_external_url`).
 pub fn request(url: &str) {
     let url = url.trim();
@@ -29,6 +61,15 @@ pub fn request(url: &str) {
     if let Some(code) = golive_gift_code(url) {
         if let Ok(mut g) = GIFT.lock() {
             *g = Some(code);
+        }
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+        return;
+    }
+    if NATIVE_ONLY_MODE.load(Ordering::Acquire) {
+        if let Ok(mut q) = ROUTED.lock() {
+            q.push_back(url.to_string());
         }
         if let Some(ctx) = CTX.get() {
             ctx.request_repaint();
@@ -67,7 +108,7 @@ pub fn take_gift_code() -> Option<String> {
 }
 
 /// "golive.nemtudo.me" de "https://golive.nemtudo.me/pro?x=1".
-fn host_of(url: &str) -> &str {
+pub fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);

@@ -126,7 +126,7 @@ struct UserProfileResponse {
     #[serde(default)]
     profile_group: Option<serde_json::Value>,
     #[serde(default)]
-    comments: Vec<serde_json::Value>,
+    comments: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -349,10 +349,27 @@ fn parse_comment_value(v: &serde_json::Value) -> Option<ProfileComment> {
     let likes = v
         .get("reactions")
         .and_then(|r| r.as_array())
-        .and_then(|arr| arr.iter().find_map(|item| item.get("users").and_then(|u| u.as_array()).map(|u| u.len())))
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    item.get("count")
+                        .and_then(|c| c.as_u64())
+                        .or_else(|| item.get("users").and_then(|u| u.as_array()).map(|u| u.len() as u64))
+                        .unwrap_or(0) as usize
+                })
+                .sum()
+        })
         .or_else(|| v.get("likes").and_then(|x| x.as_u64()).map(|n| n as usize))
         .unwrap_or(0);
-    let liked_by_me = v.get("likedByMe").and_then(|x| x.as_bool()).unwrap_or(false);
+    let liked_by_me = v
+        .get("likedByMe")
+        .and_then(|x| x.as_bool())
+        .or_else(|| {
+            v.get("reactions")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().any(|item| item.get("me").and_then(|m| m.as_bool()) == Some(true)))
+        })
+        .unwrap_or(false);
     Some(ProfileComment {
         id,
         author_id,
@@ -364,6 +381,20 @@ fn parse_comment_value(v: &serde_json::Value) -> Option<ProfileComment> {
         likes,
         liked_by_me,
     })
+}
+
+#[cfg(feature = "mod_perfil")]
+fn extract_profile_comments(raw: Option<&serde_json::Value>) -> Vec<ProfileComment> {
+    match raw {
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(parse_comment_value).collect(),
+        Some(serde_json::Value::Object(map)) => map
+            .get("comments")
+            .or_else(|| map.get("items"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(parse_comment_value).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(feature = "mod_perfil")]
@@ -398,7 +429,7 @@ pub fn fetch_user_profile(
             member: g.get("member").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     });
-    let comments = parsed.comments.iter().filter_map(parse_comment_value).collect();
+    let comments = extract_profile_comments(parsed.comments.as_ref());
     Ok(UserProfileData {
         account: parsed.account,
         live_room: parsed.live.map(|l| (l.room, l.people_count)),
@@ -963,5 +994,63 @@ mod oauth_tests {
         assert!(u.starts_with("https://apigolive.nemtudo.me/auth/oauth/discord/start?returnTo="));
         assert!(u.contains("%2Fdesktop%2Foauth-lite%2Fn0nce1234"));
         assert_eq!(new_oauth_nonce().len(), 48);
+    }
+}
+
+#[cfg(all(test, feature = "mod_perfil"))]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn user_profile_response_accepts_paginated_comments_object_and_legacy_array() {
+        let base_acc = r#"{
+            "id": "u1",
+            "username": "ana",
+            "displayName": "Ana",
+            "points": 10
+        }"#;
+
+        let paginated = format!(
+            r#"{{
+                "account": {base_acc},
+                "live": null,
+                "comments": {{
+                    "available": true,
+                    "enabled": true,
+                    "isOwner": false,
+                    "canModerate": false,
+                    "canComment": true,
+                    "reason": null,
+                    "comments": [
+                        {{
+                            "id": "c1",
+                            "text": "Oi!",
+                            "ts": 1700000000000,
+                            "reactions": [{{"emoji": "❤️", "count": 2, "me": true, "names": ["Ana"]}}],
+                            "author": {{"id": "u2", "username": "bia", "displayName": "Bia", "avatarUrl": null}}
+                        }}
+                    ],
+                    "hasMore": false
+                }}
+            }}"#
+        );
+        let parsed: UserProfileResponse = serde_json::from_str(&paginated).unwrap();
+        let comments = extract_profile_comments(parsed.comments.as_ref());
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].id, "c1");
+        assert_eq!(comments[0].likes, 2);
+        assert!(comments[0].liked_by_me);
+
+        let disabled = format!(r#"{{"account": {base_acc}, "comments": {{"available": false}}}}"#);
+        let parsed_dis: UserProfileResponse = serde_json::from_str(&disabled).unwrap();
+        assert!(extract_profile_comments(parsed_dis.comments.as_ref()).is_empty());
+
+        let legacy_arr = format!(r#"{{"account": {base_acc}, "comments": []}}"#);
+        let parsed_arr: UserProfileResponse = serde_json::from_str(&legacy_arr).unwrap();
+        assert!(extract_profile_comments(parsed_arr.comments.as_ref()).is_empty());
+
+        let null_comments = format!(r#"{{"account": {base_acc}, "comments": null}}"#);
+        let parsed_null: UserProfileResponse = serde_json::from_str(&null_comments).unwrap();
+        assert!(extract_profile_comments(parsed_null.comments.as_ref()).is_empty());
     }
 }

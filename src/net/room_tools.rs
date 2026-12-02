@@ -272,6 +272,7 @@ pub const PANEL_TOOL_KINDS: &[(&str, &str, &str)] = &[
     ("tasks", "Tarefas", "Lista de tarefas compartilhada"),
     ("wheel", "Roleta", "Sorteio girando para a sala toda ver"),
     ("calc", "Calculadora", "Contas que a sala inteira vê e faz junto"),
+    ("poll", "Enquete", "Crie uma votação rápida na sala"),
     ("annotate", "Anotar na tela", "Desenhe por cima da tela compartilhada"),
 ];
 
